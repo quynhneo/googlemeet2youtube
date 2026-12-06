@@ -1,0 +1,40 @@
+"""Load private settings from outside the source checkout."""
+import json
+import os
+from pathlib import Path
+
+DATA_DIR = Path(os.environ.get(
+    "GOOGLEMEET2YOUTUBE_HOME", Path.home() / ".config" / "googlemeet2youtube"
+)).expanduser()
+CONFIG_FILE = DATA_DIR / "config.json"
+
+
+def load_settings():
+    if not CONFIG_FILE.is_file():
+        return None
+    settings = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+    if not isinstance(settings, dict):
+        raise ValueError(f"{CONFIG_FILE} must contain a JSON object.")
+    if not all(isinstance(settings.get(key), str) and settings[key]
+               for key in ("timezone", "archive_folder")):
+        raise ValueError("Configuration requires nonempty timezone and archive_folder strings.")
+    rules = settings.get("routing_rules")
+    if not isinstance(rules, list) or any(
+        not isinstance(rule, dict) or any(
+            not isinstance(rule.get(key), str) or not rule[key]
+            for key in ("attendee", "playlist_name", "playlist_id")
+        ) for rule in rules
+    ):
+        raise ValueError("routing_rules must be a list of attendee, playlist_name, and playlist_id objects.")
+    excluded = settings.get("excluded_participants")
+    if not isinstance(excluded, list) or any(not isinstance(name, str) for name in excluded):
+        raise ValueError("excluded_participants must be a list of names.")
+    minimum = settings.get("minimum_attendees", 4)
+    if not isinstance(minimum, int) or isinstance(minimum, bool) or minimum < 1:
+        raise ValueError("minimum_attendees must be a positive integer.")
+    names = [rule["playlist_name"] for rule in rules]
+    if len(names) != len(set(names)) or "unsorted" in names:
+        raise ValueError("Routing playlist names must be unique and cannot be 'unsorted'.")
+    if any(rule["playlist_id"].startswith("REPLACE_") for rule in rules):
+        raise ValueError("Replace the example playlist ID before running the application.")
+    return settings

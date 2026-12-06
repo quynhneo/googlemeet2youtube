@@ -1,0 +1,13 @@
+{
+  "timezone": "UTC",
+  "archive_folder": "conference_records",
+  "minimum_attendees": 4,
+  "routing_rules": [
+    {
+      "attendee": "Example Host",
+      "playlist_name": "Example Playlist",
+      "playlist_id": "REPLACE_WITH_PLAYLIST_ID"
+    }
+  ],
+  "excluded_participants": ["Example Bot"]
+}
