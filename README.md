@@ -96,3 +96,7 @@ a stale upload lock until confirming no upload process is running.
 
 Run `MPLBACKEND=Agg python -m unittest -v test_ytmanage test_attendance_chart test_schedule`.
 Tests use synthetic data and mocked APIs; they do not upload videos.
+
+On macOS, `RUN_LAUNCHD_TESTS=1 python -m unittest -v test_launchd_integration`
+also exercises temporary launchd jobs with simulated time and fake routine
+commands. It does not reboot the computer or upload videos.

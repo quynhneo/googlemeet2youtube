@@ -45,6 +45,20 @@ class ScheduleTest(unittest.TestCase):
             self.assertEqual(schedule.run_due(), 0)
             self.assertEqual(run.call_count, 2)
 
+    def test_friday_at_two_runs_once_not_before(self):
+        self.write_state()
+        with patch.object(schedule, "local_now") as now, \
+             patch.object(schedule, "run_command", side_effect=[0, 0]) as run:
+            now.return_value = datetime(2024, 1, 5, 1, 59)
+            self.assertEqual(schedule.run_due(), 0)
+            run.assert_not_called()
+            now.return_value = datetime(2024, 1, 5, 2, 0)
+            self.assertEqual(schedule.run_due(), 0)
+            self.assertEqual(run.call_args_list, [call("routine-upload-dry"), call("routine")])
+            self.assertEqual(schedule.read_state()["next_due"], "2024-01-12")
+            self.assertEqual(schedule.run_due(), 0)
+            self.assertEqual(run.call_count, 2)
+
     def test_failed_preflight_is_retried_without_running_routine(self):
         self.write_state()
         with patch.object(schedule, "local_now", return_value=datetime(2024, 1, 6, 8)), \

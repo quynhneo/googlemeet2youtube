@@ -1,4 +1,5 @@
 .venv/
+.github/
 __pycache__/
 client_secret*.json
 token.json
