@@ -1,0 +1,448 @@
+import csv
+import io
+import json
+import stat
+import tempfile
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+from zoneinfo import ZoneInfo
+
+import matplotlib
+
+matplotlib.use("Agg")
+
+from google.auth.exceptions import RefreshError
+
+import auth
+import settings
+import ytmanage
+
+
+class PageRequest:
+    def __init__(self, pages, index=0):
+        self.pages = pages
+        self.index = index
+
+    def execute(self):
+        return self.pages[self.index]
+
+
+def paginated_resource(pages_by_parent):
+    resource = MagicMock()
+    resource.list.side_effect = lambda **kwargs: PageRequest(pages_by_parent[kwargs.get("parent")])
+    resource.list_next.side_effect = lambda request, response: (
+        PageRequest(request.pages, request.index + 1) if response.get("nextPageToken") else None
+    )
+    return resource
+
+
+def video(file_id, created_time):
+    return {"id": file_id, "name": f"Recording {file_id}.mp4", "createdTime": created_time}
+
+
+class ConfiguredTest(unittest.TestCase):
+    def setUp(self):
+        settings = patch.multiple(
+            ytmanage,
+            SETTINGS={},
+            DISPLAY_TIMEZONE=ZoneInfo("America/New_York"),
+            ROUTING_RULES=[
+                {"attendee": "Example Host A", "playlist_name": "Playlist A", "playlist_id": "id-a"},
+                {"attendee": "Example Host B", "playlist_name": "Playlist B", "playlist_id": "id-b"},
+            ],
+            EXCLUDED_PARTICIPANTS={"Example Bot"},
+        )
+        settings.start()
+        self.addCleanup(settings.stop)
+
+
+class UploadWorkflowTest(ConfiguredTest):
+    def test_routine_requires_explicit_upload_history(self):
+        with tempfile.TemporaryDirectory() as directory, \
+             patch.object(ytmanage, "UPLOADED_LOG", Path(directory) / "uploaded.json"), \
+             patch.object(ytmanage, "drive_service") as drive:
+            with self.assertRaisesRegex(RuntimeError, "Upload history is missing"):
+                ytmanage.routine_upload(SimpleNamespace(privacy="private"))
+        drive.assert_not_called()
+
+    def test_concurrent_uploads_are_blocked_and_lock_is_released(self):
+        with tempfile.TemporaryDirectory() as directory, \
+             patch.object(ytmanage, "UPLOADED_LOG", Path(directory) / "uploaded.json"):
+            lock = Path(directory) / "uploaded.json.lock"
+            with self.assertRaisesRegex(OSError, "failure"):
+                with ytmanage.upload_lock():
+                    self.assertTrue(lock.exists())
+                    with self.assertRaisesRegex(RuntimeError, "Another upload"):
+                        with ytmanage.upload_lock():
+                            self.fail("Concurrent upload acquired the lock")
+                    raise OSError("failure")
+            self.assertFalse(lock.exists())
+
+    def test_batch_dry_run_skips_tracked_ids_and_reads_all_pages_without_youtube(self):
+        tracked = video("tracked", "2024-11-05T00:00:00Z")
+        new = video("new", "2024-11-06T00:00:00Z")
+        files = paginated_resource({None: [
+            {"files": [tracked], "nextPageToken": "next"},
+            {"files": [new]},
+        ]})
+        drive = MagicMock()
+        drive.files.return_value = files
+        args = SimpleNamespace(start_date=None, end_date=None, confirm=False,
+                               privacy="unlisted", description="")
+        with patch.object(ytmanage, "drive_service", return_value=drive), \
+             patch.object(ytmanage, "meet_service"), \
+             patch.object(ytmanage, "youtube_service") as youtube, \
+             patch.object(ytmanage, "load_uploaded", return_value={"uploads": {"tracked": {}}}), \
+             patch.object(ytmanage, "get_recording_context", return_value=(set(), None)) as participants, \
+             patch.object(ytmanage, "save_uploaded") as save, \
+             redirect_stdout(io.StringIO()) as output:
+            ytmanage.batch_upload(args)
+        youtube.assert_not_called()
+        save.assert_not_called()
+        participants.assert_called_once()
+        self.assertEqual(participants.call_args.args[1], "new")
+        self.assertIn("Already uploaded", output.getvalue())
+        self.assertIn("1 video(s)", output.getvalue())
+        self.assertIn("nextPageToken", files.list.call_args.kwargs["fields"])
+
+    def test_batch_recovers_failed_playlist_without_reuploading(self):
+        item = video("file", "2024-11-05T00:00:00Z")
+        args = SimpleNamespace(start_date=None, end_date=None, confirm=True,
+                               privacy="unlisted", description="")
+        yt = MagicMock()
+        yt.playlistItems.return_value.list.return_value.execute.return_value = {"items": []}
+        with tempfile.TemporaryDirectory() as directory, \
+             patch.object(ytmanage, "UPLOADED_LOG", Path(directory) / "uploaded.json"), \
+             patch.object(ytmanage, "drive_service"), patch.object(ytmanage, "meet_service"), \
+             patch.object(ytmanage, "youtube_service", return_value=yt), \
+             patch.object(ytmanage, "recording_files", return_value=[item]), \
+             patch.object(ytmanage, "get_recording_context", return_value=(set(), None)), \
+             patch.object(ytmanage, "choose_playlist", return_value=("playlist", "unsorted")), \
+             patch.object(ytmanage, "get_file_stream_from_drive",
+                          side_effect=lambda *_: (io.BytesIO(b"x"), {"mimeType": "video/mp4"})), \
+             patch.object(ytmanage, "upload_to_youtube_from_stream", return_value="youtube-id") as upload, \
+             patch.object(ytmanage, "add_to_playlist", side_effect=[OSError("temporary failure"), None]) as add, \
+             redirect_stdout(io.StringIO()):
+            with self.assertRaisesRegex(OSError, "temporary failure"):
+                ytmanage.batch_upload(args)
+            saved = ytmanage.load_uploaded()
+            self.assertEqual(saved["uploads"]["file"]["video_id"], "youtube-id")
+            self.assertTrue(saved["uploads"]["file"]["playlist_pending"])
+            ytmanage.batch_upload(args)
+            self.assertFalse(ytmanage.load_uploaded()["uploads"]["file"]["playlist_pending"])
+        self.assertEqual(upload.call_count, 1)
+        self.assertEqual(add.call_count, 2)
+
+    def test_playlist_recovery_does_not_duplicate_an_existing_item(self):
+        state = {"uploads": {"file": {"name": "Recording", "video_id": "video",
+                                      "playlist_id": "playlist", "playlist_pending": True}}}
+        yt = MagicMock()
+        yt.playlistItems.return_value.list.return_value.execute.return_value = {"items": [{"id": "item"}]}
+        with tempfile.TemporaryDirectory() as directory, \
+             patch.object(ytmanage, "UPLOADED_LOG", Path(directory) / "uploaded.json"), \
+             patch.object(ytmanage, "add_to_playlist") as add, redirect_stdout(io.StringIO()):
+            ytmanage.resume_pending_playlists(yt, state)
+            self.assertFalse(ytmanage.load_uploaded()["uploads"]["file"]["playlist_pending"])
+        add.assert_not_called()
+
+    def test_routine_stops_on_failure_and_preserves_oldest_first_watermark(self):
+        older = video("older", "2024-11-05T00:00:00Z")
+        newer = video("newer", "2024-11-06T00:00:00Z")
+        args = SimpleNamespace(privacy="unlisted")
+        with tempfile.TemporaryDirectory() as directory, \
+             patch.object(ytmanage, "UPLOADED_LOG", Path(directory) / "uploaded.json"), \
+             patch.object(ytmanage, "drive_service"), patch.object(ytmanage, "meet_service"), \
+             patch.object(ytmanage, "youtube_service"), \
+             patch.object(ytmanage, "recording_files", return_value=[newer, older]), \
+             patch.object(ytmanage, "get_recording_context", return_value=(set(), None)), \
+             patch.object(ytmanage, "choose_playlist", return_value=("playlist", "unsorted")), \
+             patch.object(ytmanage, "get_file_stream_from_drive",
+                          side_effect=lambda *_: (io.BytesIO(b"x"), {"mimeType": "video/mp4"})), \
+             patch.object(ytmanage, "upload_to_youtube_from_stream",
+                          side_effect=["old-id", OSError("upload failed"), "new-id"]) as upload, \
+             patch.object(ytmanage, "add_to_playlist"), redirect_stdout(io.StringIO()):
+            ytmanage.save_uploaded({"uploads": {}})
+            with self.assertRaisesRegex(OSError, "upload failed"):
+                ytmanage.routine_upload(args)
+            saved = ytmanage.load_uploaded()
+            self.assertEqual(saved["last_uploaded_time"], older["createdTime"])
+            self.assertEqual(set(saved["uploads"]), {"older"})
+            ytmanage.routine_upload(args)
+            saved = ytmanage.load_uploaded()
+            self.assertEqual(saved["last_uploaded_time"], newer["createdTime"])
+            self.assertEqual(set(saved["uploads"]), {"older", "newer"})
+            self.assertEqual(upload.call_count, 3)
+
+    def test_legacy_watermark_and_read_only_routine_dry_run(self):
+        older = video("older", "2024-11-05T00:00:00Z")
+        newer = video("newer", "2024-11-06T00:00:00Z")
+        candidate = video("candidate", "2024-11-07T00:00:00Z")
+        drive = MagicMock()
+        drive.files.return_value.get.side_effect = lambda fileId, **_: SimpleNamespace(
+            execute=lambda: {"createdTime": {"older": older, "newer": newer}[fileId]["createdTime"]}
+        )
+        args = SimpleNamespace(month=None, year=2026)
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory) / "uploaded.json"
+            original = json.dumps(["older", "newer"])
+            log.write_text(original)
+            with patch.object(ytmanage, "UPLOADED_LOG", log), \
+                 patch.object(ytmanage, "drive_service", return_value=drive), \
+                 patch.object(ytmanage, "meet_service"), \
+                 patch.object(ytmanage, "youtube_service") as youtube, \
+                 patch.object(ytmanage, "recording_files", return_value=[candidate]) as listings, \
+                 patch.object(ytmanage, "get_recording_context", return_value=(set(), None)), \
+                 redirect_stdout(io.StringIO()):
+                ytmanage.routine_upload_dry_test(args)
+            self.assertEqual(log.read_text(), original)
+        youtube.assert_not_called()
+        self.assertIn(newer["createdTime"], listings.call_args.args[1])
+
+    def test_manual_upload_is_recorded_for_future_routines(self):
+        args = SimpleNamespace(file_id="file", title=None, description="", privacy="private",
+                               tag=None, playlist=None)
+        metadata = {"name": "Recording.mp4", "createdTime": "2024-11-05T00:00:00Z", "mimeType": "video/mp4"}
+        with tempfile.TemporaryDirectory() as directory, \
+             patch.object(ytmanage, "UPLOADED_LOG", Path(directory) / "uploaded.json"), \
+             patch.object(ytmanage, "drive_service"), patch.object(ytmanage, "youtube_service"), \
+             patch.object(ytmanage, "get_file_stream_from_drive", return_value=(io.BytesIO(b"x"), metadata)), \
+             patch.object(ytmanage, "upload_to_youtube_from_stream", return_value="youtube-id"), \
+             redirect_stdout(io.StringIO()):
+            ytmanage.upload(args)
+            entry = ytmanage.load_uploaded()["uploads"]["file"]
+        self.assertEqual(entry["video_id"], "youtube-id")
+        self.assertEqual(entry["created_time"], metadata["createdTime"])
+        self.assertFalse(entry["playlist_pending"])
+
+    def test_youtube_upload_uses_the_drive_video_mime_type(self):
+        yt = MagicMock()
+        yt.videos.return_value.insert.return_value.next_chunk.return_value = (None, {"id": "video"})
+        with redirect_stdout(io.StringIO()):
+            ytmanage.upload_to_youtube_from_stream(
+                yt, io.BytesIO(b"video"), "title", "", "private", [], "video/webm"
+            )
+        media = yt.videos.return_value.insert.call_args.kwargs["media_body"]
+        self.assertEqual(media.mimetype(), "video/webm")
+        self.assertEqual(media.getbytes(0, 5), b"video")
+
+    def test_full_routine_still_archives_when_upload_fails(self):
+        with patch.object(ytmanage, "routine_upload", side_effect=RuntimeError("upload failed")), \
+             patch.object(ytmanage, "drive_service"), patch.object(ytmanage, "meet_service"), \
+             patch.object(ytmanage, "archive_attendance_records") as archive, \
+             redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            with self.assertRaisesRegex(RuntimeError, "upload failed"):
+                ytmanage.routine(SimpleNamespace())
+        archive.assert_called_once()
+
+    def test_date_range_uses_eastern_midnights_across_daylight_saving(self):
+        query = ytmanage.batch_recording_query("2026-03-08", "2026-03-08")
+        self.assertIn("createdTime >= '2026-03-08T05:00:00Z'", query)
+        self.assertIn("createdTime < '2026-03-09T04:00:00Z'", query)
+        with self.assertRaises(ValueError):
+            ytmanage.batch_recording_query("2026-03-09", "2026-03-08")
+
+    def test_title_uses_recording_start_not_later_drive_creation(self):
+        item = video("file", "2024-11-06T05:10:00Z")
+        title = ytmanage.title_for_recording(item, {"Example Host A", "Example Host B"},
+                                             "2024-11-06T04:30:00Z")
+        self.assertEqual(title, "2024 11 05 | Example Host A")
+
+
+class MeetArchiveTest(ConfiguredTest):
+    def test_duplicate_archive_folders_are_not_selected_arbitrarily(self):
+        files = paginated_resource({None: [
+            {"files": [{"id": "first"}], "nextPageToken": "next"},
+            {"files": [{"id": "second"}]},
+        ]})
+        drive = MagicMock()
+        drive.files.return_value = files
+        with self.assertRaisesRegex(RuntimeError, "Multiple Drive folders"):
+            ytmanage.attendance_folder(drive, create=True)
+        files.create.assert_not_called()
+
+    def test_recording_is_matched_by_drive_id_across_meet_pages(self):
+        records = paginated_resource({None: [
+            {"conferenceRecords": [{"name": "unrelated"}], "nextPageToken": "next"},
+            {"conferenceRecords": [{"name": "matching"}]},
+        ]})
+        recordings = paginated_resource({
+            "unrelated": [{"recordings": [{"driveDestination": {"file": "other"}}]}],
+            "matching": [
+                {"recordings": [], "nextPageToken": "next"},
+                {"recordings": [{"driveDestination": {"file": "target"},
+                                 "startTime": "2024-11-06T04:30:00Z"}]},
+            ],
+        })
+        participants = paginated_resource({"matching": [
+            {"participants": [{"signedinUser": {"displayName": "Zoë Müller"}}], "nextPageToken": "next"},
+            {"participants": [{"anonymousUser": {"displayName": "Example Host A"}},
+                              {"signedinUser": {"displayName": "Example Bot"}}]},
+        ]})
+        records.recordings.return_value = recordings
+        records.participants.return_value = participants
+        meet = MagicMock()
+        meet.conferenceRecords.return_value = records
+        self.assertEqual(ytmanage.get_recording_context(meet, "target"),
+                         ({"Zoë Müller", "Example Host A"}, "2024-11-06T04:30:00Z"))
+        with redirect_stderr(io.StringIO()) as error:
+            self.assertEqual(ytmanage.get_recording_context(meet, "missing"), (set(), None))
+        self.assertIn("using unsorted", error.getvalue())
+
+    def test_archive_preserves_raw_records_sessions_and_utf8_csv(self):
+        record = {"name": "conferenceRecords/one", "startTime": "2026-03-08T06:00:00Z",
+                  "endTime": "2026-03-08T07:05:00Z", "space": "spaces/example"}
+        empty_record = {"name": "conferenceRecords/two", "startTime": "2026-03-09T00:00:00Z"}
+        participant = {"name": "conferenceRecords/one/participants/p",
+                       "signedinUser": {"displayName": "Zoë Müller", "user": "users/example"},
+                       "earliestStartTime": "2026-03-08T06:00:00Z",
+                       "latestEndTime": "2026-03-08T07:05:00Z"}
+        sessions = [
+            {"name": "sessions/1", "startTime": "2026-03-08T06:00:00Z", "endTime": "2026-03-08T06:20:00Z"},
+            {"name": "sessions/2", "startTime": "2026-03-08T06:10:00Z", "endTime": "2026-03-08T06:30:00Z"},
+            {"name": "sessions/3", "startTime": "2026-03-08T07:00:00Z", "endTime": "2026-03-08T07:05:00Z"},
+        ]
+        records = paginated_resource({None: [
+            {"conferenceRecords": [record], "nextPageToken": "next"},
+            {"conferenceRecords": [empty_record]},
+        ]})
+        participants = paginated_resource({
+            record["name"]: [{"participants": [participant]}],
+            empty_record["name"]: [{"participants": []}],
+        })
+        participant_sessions = paginated_resource({participant["name"]: [
+            {"participantSessions": sessions[:2], "nextPageToken": "next"},
+            {"participantSessions": sessions[2:]},
+        ]})
+        participants.participantSessions.return_value = participant_sessions
+        records.participants.return_value = participants
+        meet = MagicMock()
+        meet.conferenceRecords.return_value = records
+        drive = MagicMock()
+        with patch.object(ytmanage, "attendance_folder", return_value="folder"), \
+             redirect_stdout(io.StringIO()):
+            ytmanage.archive_attendance_records(drive, meet)
+        calls = drive.files.return_value.create.call_args_list
+        self.assertEqual(len(calls), 2)
+        raw_media = calls[0].kwargs["media_body"]
+        raw = json.loads(raw_media.getbytes(0, raw_media.size()))
+        self.assertEqual(raw["conferenceRecords"][0]["conferenceRecord"], record)
+        self.assertEqual(raw["conferenceRecords"][0]["participants"][0]["participant"], participant)
+        self.assertEqual(raw["conferenceRecords"][0]["participants"][0]["sessions"], sessions)
+        self.assertEqual(raw["conferenceRecords"][1]["conferenceRecord"], empty_record)
+        csv_media = calls[1].kwargs["media_body"]
+        csv_bytes = csv_media.getbytes(0, csv_media.size())
+        self.assertTrue(csv_bytes.startswith(b"\xef\xbb\xbf"))
+        rows = list(csv.DictReader(io.StringIO(csv_bytes.decode("utf-8-sig"))))
+        self.assertEqual(rows[0]["Participant Name"], "Zoë Müller")
+        self.assertEqual(rows[0]["Duration (min)"], "35")
+        self.assertEqual(rows[0]["Conference Record"], record["name"])
+        self.assertEqual(rows[1]["Participant Name"], "N/A")
+
+    def test_incomplete_or_zero_length_sessions_are_not_misreported(self):
+        self.assertEqual(ytmanage.participant_duration_minutes([]), "")
+        self.assertEqual(ytmanage.participant_duration_minutes([{"startTime": "2024-11-01T05:00:00Z"}]), "")
+        self.assertEqual(ytmanage.participant_duration_minutes([
+            {"startTime": "2024-11-01T05:00:00Z", "endTime": "2024-11-01T05:00:00Z"}
+        ]), "0")
+
+    def test_analysis_aggregates_unique_names_across_paginated_snapshots(self):
+        first = (
+            "Meeting Date (EST),Start Time,Participant Name\n"
+            "2024-11-05,20:00,Alice\n,,Bob\n,,Bob\n,,Sample\n"
+            "2024-11-08,09:00,Alone\n,,Another\n"
+            "2024-11-08,09:30,Third\n,,Fourth\n"
+        ).encode("utf-8-sig")
+        second = (
+            "Meeting Date (EST),Start Time,Participant Name,Conference Record\n"
+            "2024-11-05,20:00,Alice,conferenceRecords/one\n,,Dan,\n"
+            "2024-11-09,20:00,Eve,conferenceRecords/two\n,,Frank,\n,,George,\n,,Helen,\n"
+        ).encode("utf-8")
+        files = paginated_resource({None: [
+            {"files": [{"id": "one", "name": "attendance_one.csv"}], "nextPageToken": "next"},
+            {"files": [{"id": "two", "name": "attendance_two.csv"}]},
+        ]})
+        files.get_media.side_effect = lambda fileId, **_: {"one": first, "two": second}[fileId]
+        drive = MagicMock()
+        drive.files.return_value = files
+
+        class FakeDownloader:
+            def __init__(self, target, request):
+                self.target, self.data = target, request
+
+            def next_chunk(self):
+                self.target.write(self.data)
+                return None, True
+
+        with patch.object(ytmanage, "drive_service", return_value=drive), \
+             patch.object(ytmanage, "attendance_folder", return_value="folder"), \
+             patch.object(ytmanage, "MediaIoBaseDownload", FakeDownloader), \
+             patch.object(ytmanage, "attendance_chart") as chart, \
+             patch.object(ytmanage.plt, "close"), redirect_stdout(io.StringIO()):
+            ytmanage.analyze_attendance_archive(SimpleNamespace(upload=False))
+        groups, start, end, total = chart.call_args.args
+        self.assertEqual((start, end, total), ("2024-11-05", "2024-11-09", 2))
+        self.assertEqual(set(groups[1]), {"Alice", "Bob", "Sample", "Dan", "Eve", "Frank", "George", "Helen"})
+        self.assertIn("nextPageToken", files.list.call_args.kwargs["fields"])
+
+    def test_malformed_attendance_rows_fail_explicitly(self):
+        with self.assertRaisesRegex(ValueError, "before the first meeting date"):
+            ytmanage.collect_attendance_meetings(
+                b"Meeting Date (EST),Start Time,Participant Name\n,,Alice\n", "bad.csv", {}
+            )
+
+    def test_ambiguous_legacy_meeting_is_not_assigned_to_the_wrong_record(self):
+        meetings = {
+            ("2024-11-05", "20:00", ""): {"Alice"},
+            ("2024-11-05", "20:00", "record/one"): {"Bob"},
+            ("2024-11-05", "20:00", "record/two"): {"Carol"},
+        }
+        with self.assertRaisesRegex(ValueError, "matches multiple conference records"):
+            ytmanage.attendance_by_date(meetings)
+
+
+class AuthenticationTest(unittest.TestCase):
+    def test_revoked_credentials_never_open_browser_in_unattended_mode(self):
+        with tempfile.TemporaryDirectory() as directory:
+            token = Path(directory) / "token.json"
+            secret = Path(directory) / "client_secret.json"
+            token.write_text("{}")
+            secret.write_text("{}")
+            expired = MagicMock(expired=True, valid=False, refresh_token="refresh")
+            expired.refresh.side_effect = RefreshError("revoked")
+            renewed = MagicMock(valid=True)
+            renewed.to_json.return_value = "{}"
+            flow = MagicMock()
+            flow.run_local_server.return_value = renewed
+            with patch.object(auth, "TOKEN", token), patch.object(auth, "CLIENT_SECRET", secret), \
+                 patch.object(auth.Credentials, "from_authorized_user_file", return_value=expired), \
+                 patch.object(auth.InstalledAppFlow, "from_client_secrets_file", return_value=flow):
+                with self.assertRaisesRegex(SystemExit, "Authentication refresh failed"):
+                    auth.get_credentials(interactive=False)
+                flow.run_local_server.assert_not_called()
+                self.assertIs(auth.get_credentials(interactive=True), renewed)
+                flow.run_local_server.assert_called_once()
+                self.assertEqual(stat.S_IMODE(token.stat().st_mode), 0o600)
+
+    def test_settings_validate_required_routing(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory) / "config.json"
+            example = {
+                "timezone": "UTC", "archive_folder": "records",
+                "routing_rules": [{"attendee": "Host", "playlist_name": "Talks",
+                                   "playlist_id": "REPLACE_WITH_PLAYLIST_ID"}],
+                "excluded_participants": [],
+            }
+            config.write_text(json.dumps(example))
+            with patch.object(settings, "CONFIG_FILE", config):
+                with self.assertRaisesRegex(ValueError, "Replace the example"):
+                    settings.load_settings()
+                example["routing_rules"][0]["playlist_id"] = "sample-id"
+                config.write_text(json.dumps(example))
+                self.assertEqual(settings.load_settings(), example)
+
+
+if __name__ == "__main__":
+    unittest.main()
