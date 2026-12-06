@@ -32,9 +32,12 @@ def load_settings():
     minimum = settings.get("minimum_attendees", 4)
     if not isinstance(minimum, int) or isinstance(minimum, bool) or minimum < 1:
         raise ValueError("minimum_attendees must be a positive integer.")
-    names = [rule["playlist_name"] for rule in rules]
-    if len(names) != len(set(names)) or "unsorted" in names:
-        raise ValueError("Routing playlist names must be unique and cannot be 'unsorted'.")
+    playlist_ids = {}
+    for rule in rules:
+        name, playlist_id = rule["playlist_name"], rule["playlist_id"]
+        if name == "unsorted" or (name in playlist_ids and playlist_ids[name] != playlist_id):
+            raise ValueError("Routing playlists must have consistent IDs and cannot be named 'unsorted'.")
+        playlist_ids[name] = playlist_id
     if any(rule["playlist_id"].startswith("REPLACE_") for rule in rules):
         raise ValueError("Replace the example playlist ID before running the application.")
     return settings

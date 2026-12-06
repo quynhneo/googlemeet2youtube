@@ -447,8 +447,15 @@ class AuthenticationTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "Replace the example"):
                     settings.load_settings()
                 example["routing_rules"][0]["playlist_id"] = "sample-id"
+                example["routing_rules"].append(
+                    {"attendee": "Another Host", "playlist_name": "Talks", "playlist_id": "sample-id"}
+                )
                 config.write_text(json.dumps(example))
                 self.assertEqual(settings.load_settings(), example)
+                example["routing_rules"][1]["playlist_id"] = "different-id"
+                config.write_text(json.dumps(example))
+                with self.assertRaisesRegex(ValueError, "consistent IDs"):
+                    settings.load_settings()
 
 
 if __name__ == "__main__":
