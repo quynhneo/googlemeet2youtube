@@ -1,5 +1,8 @@
 .venv/
-.github/
+.github/*
+!.github/workflows/
+.github/workflows/*
+!.github/workflows/tests.yml
 __pycache__/
 client_secret*.json
 token.json
