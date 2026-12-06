@@ -1,4 +1,3 @@
-import json
 import plistlib
 import subprocess
 import tempfile
@@ -134,6 +133,89 @@ class ScheduleTest(unittest.TestCase):
         self.assertFalse(self.state.exists())
         self.assertFalse(self.agent.exists())
         self.assertTrue(all(path.exists() for path in paths))
+
+    def prepare_existing_agent(self):
+        self.write_state(next_due="2024-01-12")
+        self.agent.parent.mkdir(parents=True)
+        agent = schedule.agent_configuration()
+        agent["ProgramArguments"][2] = "/old/python"
+        original = plistlib.dumps(agent)
+        self.agent.write_bytes(original)
+        return original
+
+    def test_runtime_update_preserves_schedule_and_state(self):
+        original = self.prepare_existing_agent()
+        original_state = self.state.read_bytes()
+        new_python = str(Path(self.directory.name) / "python")
+        with patch.object(schedule.sys, "platform", "darwin"), \
+             patch.object(schedule.sys, "executable", new_python), \
+             patch.object(schedule.os, "access", return_value=True), \
+             patch.object(schedule, "local_now", return_value=datetime(2024, 1, 6, 8)), \
+             patch.object(schedule.subprocess, "run",
+                          return_value=SimpleNamespace(returncode=0, stdout=new_python)) as run:
+            schedule.update_runtime()
+        agent = plistlib.loads(self.agent.read_bytes())
+        self.assertEqual(agent["ProgramArguments"][2], new_python)
+        self.assertEqual(agent["StartCalendarInterval"], {"Weekday": 5, "Hour": 2, "Minute": 0})
+        self.assertEqual(self.state.read_bytes(), original_state)
+        backups = list(Path(self.directory.name).glob("launchd-runtime-backup-*.plist"))
+        self.assertEqual(len(backups), 1)
+        self.assertEqual(backups[0].read_bytes(), original)
+        self.assertTrue(any("bootout" in c.args[0] for c in run.call_args_list))
+        self.assertTrue(any("bootstrap" in c.args[0] for c in run.call_args_list))
+
+    def test_runtime_update_detects_unloaded_configuration_change(self):
+        self.prepare_existing_agent()
+        with patch.object(schedule.sys, "platform", "darwin"), \
+             patch.object(schedule.sys, "executable", "/old/python"), \
+             patch.object(schedule.os, "access", return_value=True), \
+             patch.object(schedule, "local_now", return_value=datetime(2024, 1, 6, 8)), \
+             patch.object(schedule.subprocess, "run",
+                          return_value=SimpleNamespace(returncode=0, stdout="/different/python")):
+            with self.assertRaisesRegex(RuntimeError, "does not match"):
+                schedule.update_runtime()
+
+    def test_runtime_update_refuses_when_routine_is_due(self):
+        self.prepare_existing_agent()
+        original_state = self.state.read_bytes()
+        with patch.object(schedule.sys, "platform", "darwin"), \
+             patch.object(schedule.os, "access", return_value=True), \
+             patch.object(schedule, "local_now", return_value=datetime(2024, 1, 12, 3)), \
+             patch.object(schedule.subprocess, "run") as run:
+            with self.assertRaisesRegex(RuntimeError, "routine is due"):
+                schedule.update_runtime()
+        run.assert_not_called()
+        self.assertEqual(self.state.read_bytes(), original_state)
+
+    def test_runtime_update_refuses_unexpected_agent_configuration(self):
+        original = self.prepare_existing_agent()
+        agent = plistlib.loads(original)
+        agent["StartCalendarInterval"]["Hour"] = 3
+        self.agent.write_bytes(plistlib.dumps(agent))
+        with patch.object(schedule.sys, "platform", "darwin"), \
+             patch.object(schedule.os, "access", return_value=True), \
+             patch.object(schedule, "local_now", return_value=datetime(2024, 1, 6, 8)), \
+             patch.object(schedule.subprocess, "run") as run:
+            with self.assertRaisesRegex(RuntimeError, "does not match"):
+                schedule.update_runtime()
+        run.assert_not_called()
+
+    def test_runtime_update_restores_old_agent_after_bootstrap_failure(self):
+        original = self.prepare_existing_agent()
+        original_state = self.state.read_bytes()
+        ok = SimpleNamespace(returncode=0)
+        error = subprocess.CalledProcessError(1, ["launchctl", "bootstrap"])
+        with patch.object(schedule.sys, "platform", "darwin"), \
+             patch.object(schedule.sys, "executable", "/new/python"), \
+             patch.object(schedule.os, "access", return_value=True), \
+             patch.object(schedule, "local_now", return_value=datetime(2024, 1, 6, 8)), \
+             patch.object(schedule.subprocess, "run", side_effect=[
+                 ok, ok, ok, error, SimpleNamespace(returncode=1), ok, ok,
+             ]):
+            with self.assertRaisesRegex(RuntimeError, "previous launch agent was restored"):
+                schedule.update_runtime()
+        self.assertEqual(self.agent.read_bytes(), original)
+        self.assertEqual(self.state.read_bytes(), original_state)
 
 
 if __name__ == "__main__":

@@ -105,6 +105,7 @@ def run_command(command):
 
 
 def run_due():
+    print(f"Scheduler Python: {sys.version.split()[0]}.", flush=True)
     with scheduler_lock() as acquired:
         if not acquired:
             print("A scheduler run is already in progress.")
@@ -182,6 +183,112 @@ def agent_configuration():
     }
 
 
+def write_agent_bytes(data):
+    temporary_path = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="wb", dir=AGENT_FILE.parent,
+                                         prefix=".scheduler-runtime-", delete=False) as handle:
+            temporary_path = Path(handle.name)
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        temporary_path.replace(AGENT_FILE)
+    finally:
+        if temporary_path is not None:
+            temporary_path.unlink(missing_ok=True)
+
+
+def update_runtime():
+    """Replace only the agent interpreter, preserving the existing schedule state."""
+    if sys.platform != "darwin":
+        raise RuntimeError("The launchd scheduler can only be updated on macOS.")
+    if not os.path.isabs(sys.executable) or not os.access(sys.executable, os.X_OK):
+        raise RuntimeError("The selected Python interpreter is not executable.")
+    with scheduler_lock() as acquired:
+        if not acquired:
+            raise RuntimeError("The scheduled routine is still running.")
+        state = read_state()
+        if state["status"] != "idle":
+            raise RuntimeError("Resolve the previous scheduler failure before changing its runtime.")
+        if due(date.fromisoformat(state["next_due"]), local_now()):
+            raise RuntimeError("The scheduled routine is due; let it complete before changing its runtime.")
+        original_state = STATE_FILE.read_bytes()
+        original = AGENT_FILE.read_bytes()
+        agent = plistlib.loads(original)
+        if not isinstance(agent, dict):
+            raise RuntimeError("The existing launch agent is not a property list dictionary.")
+        args = agent.get("ProgramArguments")
+        environment = agent.get("EnvironmentVariables")
+        if (agent.get("Label") != LABEL or not isinstance(args, list) or len(args) != 5
+                or args[:2] != ["/usr/bin/caffeinate", "-i"]
+                or not isinstance(args[2], str)
+                or args[3:] != [str(Path(__file__).resolve()), "run-due"]
+                or not isinstance(environment, dict)
+                or environment.get("GOOGLEMEET2YOUTUBE_HOME") != str(DATA_DIR.resolve())
+                or agent.get("StartCalendarInterval") != {"Weekday": 5, "Hour": 2, "Minute": 0}
+                or agent.get("RunAtLoad") is not True or agent.get("StartInterval") != 900):
+            raise RuntimeError("The existing launch agent does not match this project; it was not changed.")
+        domain = f"gui/{os.getuid()}"
+        service = f"{domain}/{LABEL}"
+        active = subprocess.run(["/bin/launchctl", "print", service], check=True,
+                                capture_output=True, text=True)
+        if args[2] == sys.executable:
+            if sys.executable not in active.stdout:
+                raise RuntimeError("The loaded launch agent does not match its saved configuration.")
+            print("The launch agent already uses this Python interpreter.")
+            return
+        args[2] = sys.executable
+        candidate = None
+        backup = None
+        stopped = False
+        try:
+            with tempfile.NamedTemporaryFile(mode="wb", dir=DATA_DIR, prefix="launchd-runtime-backup-",
+                                             suffix=".plist", delete=False) as handle:
+                backup = Path(handle.name)
+                handle.write(original)
+                handle.flush()
+                os.fsync(handle.fileno())
+            with tempfile.NamedTemporaryFile(mode="wb", dir=AGENT_FILE.parent,
+                                             prefix=".scheduler-runtime-", delete=False) as handle:
+                candidate = Path(handle.name)
+                plistlib.dump(agent, handle)
+                handle.flush()
+                os.fsync(handle.fileno())
+            subprocess.run(["/usr/bin/plutil", "-lint", str(candidate)], check=True)
+            if AGENT_FILE.read_bytes() != original:
+                raise RuntimeError("The launch agent changed during validation; it was not replaced.")
+            subprocess.run(["/bin/launchctl", "bootout", service], check=True)
+            stopped = True
+            candidate.replace(AGENT_FILE)
+            candidate = None
+            subprocess.run(["/bin/launchctl", "bootstrap", domain, str(AGENT_FILE)], check=True)
+            active = subprocess.run(["/bin/launchctl", "print", service], check=True,
+                                    capture_output=True, text=True)
+            if sys.executable not in active.stdout:
+                raise RuntimeError("The reloaded launch agent is not using the selected Python.")
+            if STATE_FILE.read_bytes() != original_state:
+                raise RuntimeError("Scheduler state changed during the runtime update.")
+        except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as exc:
+            if stopped:
+                try:
+                    loaded = subprocess.run(["/bin/launchctl", "print", service],
+                                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                            check=False).returncode == 0
+                    if loaded:
+                        subprocess.run(["/bin/launchctl", "bootout", service], check=True)
+                    write_agent_bytes(original)
+                    subprocess.run(["/bin/launchctl", "bootstrap", domain, str(AGENT_FILE)], check=True)
+                    subprocess.run(["/bin/launchctl", "print", service], check=True, stdout=subprocess.DEVNULL)
+                except (OSError, subprocess.CalledProcessError) as rollback_error:
+                    raise RuntimeError(f"Runtime update and rollback failed; restore the private backup at {backup}.") from rollback_error
+                raise RuntimeError("Runtime update failed; the previous launch agent was restored.") from exc
+            raise
+        finally:
+            if candidate is not None:
+                candidate.unlink(missing_ok=True)
+        print(f"Launch agent updated to {sys.executable}; previous configuration backed up at {backup}.")
+
+
 def install():
     if sys.platform != "darwin":
         raise RuntimeError("The launchd scheduler can only be installed on macOS.")
@@ -226,11 +333,13 @@ def install():
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=["install", "run-due", "reset-failed"])
+    parser.add_argument("command", choices=["install", "update-runtime", "run-due", "reset-failed"])
     args = parser.parse_args()
     try:
         if args.command == "install":
             install()
+        elif args.command == "update-runtime":
+            update_runtime()
         elif args.command == "run-due":
             raise SystemExit(run_due())
         else:

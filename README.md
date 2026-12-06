@@ -9,7 +9,7 @@ was added.
 
 ## Setup
 
-1. Use a supported Python version (3.11 or newer recommended) and install:
+1. Use a supported Python version (3.13 is tested; 3.11 or newer recommended) and install:
    `python -m venv .venv && . .venv/bin/activate && pip install -r requirements.txt`.
 2. Create a Google Cloud project, enable the Drive API, YouTube Data API v3,
    and Google Meet REST API, and create a Desktop OAuth client. For one-account
@@ -70,7 +70,11 @@ process is running. Notifications may need to be allowed in macOS settings.
 
 To check the loaded agent, run
 `launchctl print gui/$(id -u)/com.googlemeet2youtube.routine`. If the project or
-Python environment moves, its launch agent paths must be updated.
+Python environment moves, its launch agent paths must be updated. To change only
+the Python environment, install dependencies in the new environment, then run
+`/path/to/new/python schedule.py update-runtime`. This preserves the saved
+schedule, keeps a private backup of the old agent, and refuses to change a job
+that is running or due. It does not update paths if the project itself moved.
 
 Recordings are matched to Meet conferences by Drive file ID. Ordered routing
 rules select the first matching participant and playlist; unmatched recordings
