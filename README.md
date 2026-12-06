@@ -50,13 +50,31 @@ interactively first; the routine will not open a browser if authentication fails
 
 ## macOS schedule
 
-Run `python schedule.py install` once from the configured environment. It
-installs a per-user launchd agent for Friday at 2:00 a.m. in the Mac's local
-timezone. The first run is the next Friday after installation. The agent checks
-again at login and every 15 minutes, so an occurrence missed while powered off
-is run after the next login. A Mac that is asleep wakes only when the user or
-system wakes it; the agent does not turn on the computer. The user must be
-logged in, and the computer must be online.
+Add any combination of daily, weekly, or monthly entries to `schedules` in the
+private `config.json`, using 24-hour times in the Mac's local timezone:
+
+```json
+"schedules": [
+  {"frequency": "daily", "time": "08:30"},
+  {"frequency": "weekly", "weekday": "tuesday", "time": "02:00"},
+  {"frequency": "weekly", "weekday": "friday", "time": "02:00"},
+  {"frequency": "monthly", "day": 31, "time": "10:00"}
+]
+```
+
+Weekly weekdays are lowercase English names; monthly days range from 1 to 31.
+When a month has fewer days, the job runs on its last day. If `schedules` is
+absent, the original Friday 2:00 a.m. schedule remains the default.
+
+Run `python schedule.py install` once from the configured environment. After
+editing an installed schedule, run `python schedule.py update-schedule` to
+validate and activate it; the command preserves private backups of the old
+agent and state. It refuses to change a job that is running, failed, or due.
+The first occurrence is the next configured time after installation or update.
+The agent also checks at login and every 15 minutes: multiple missed
+occurrences are coalesced into one run after login. A sleeping Mac wakes only
+when the user or system wakes it; the agent does not turn on the computer. The
+user must be logged in, and the computer must be online.
 
 The job runs a read-only readiness check followed by `routine`, not attendance
 analysis. It prevents idle sleep while running and writes private logs under

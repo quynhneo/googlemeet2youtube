@@ -30,10 +30,45 @@ class ScheduleTest(unittest.TestCase):
         schedule.save_state(state)
 
     def test_calendar_boundaries(self):
-        self.assertEqual(schedule.next_friday(datetime(2024, 1, 5, 1, 59)).isoformat(), "2024-01-05")
-        self.assertEqual(schedule.next_friday(datetime(2024, 1, 5, 2, 0)).isoformat(), "2024-01-12")
-        self.assertFalse(schedule.due(datetime(2024, 1, 5).date(), datetime(2024, 1, 5, 1, 59)))
-        self.assertTrue(schedule.due(datetime(2024, 1, 5).date(), datetime(2024, 1, 6, 8, 0)))
+        self.assertEqual(schedule.next_occurrence(schedule.DEFAULT_SCHEDULES, datetime(2024, 1, 5, 1, 59)),
+                         datetime(2024, 1, 5, 2))
+        self.assertEqual(schedule.next_occurrence(schedule.DEFAULT_SCHEDULES, datetime(2024, 1, 5, 2)),
+                         datetime(2024, 1, 12, 2))
+        self.assertFalse(schedule.due(datetime(2024, 1, 5, 2), datetime(2024, 1, 5, 1, 59)))
+        self.assertTrue(schedule.due(datetime(2024, 1, 5, 2), datetime(2024, 1, 6, 8)))
+
+    def test_multiple_schedules_and_month_end(self):
+        schedules = [{"frequency": "weekly", "weekday": "tuesday", "time": "02:00"},
+                     {"frequency": "weekly", "weekday": "friday", "time": "02:00"},
+                     {"frequency": "daily", "time": "03:30"}]
+        self.assertEqual(schedule.next_occurrence(schedules, datetime(2024, 1, 1, 23)), datetime(2024, 1, 2, 2))
+        self.assertEqual(schedule.next_occurrence(schedules, datetime(2024, 1, 2, 2)), datetime(2024, 1, 2, 3, 30))
+        monthly = [{"frequency": "monthly", "day": 31, "time": "09:15"}]
+        self.assertEqual(schedule.next_occurrence(monthly, datetime(2024, 2, 1)), datetime(2024, 2, 29, 9, 15))
+        self.assertEqual(schedule.next_occurrence(monthly, datetime(2025, 2, 1)), datetime(2025, 2, 28, 9, 15))
+        self.assertEqual(schedule.next_occurrence(monthly, datetime(2025, 2, 28, 9, 15)), datetime(2025, 3, 31, 9, 15))
+        self.assertEqual(schedule.calendar_intervals(monthly), {"Hour": 9, "Minute": 15})
+
+    def test_multiple_missed_occurrences_coalesce(self):
+        schedules = [{"frequency": "weekly", "weekday": "tuesday", "time": "02:00"},
+                     {"frequency": "weekly", "weekday": "friday", "time": "02:00"},
+                     {"frequency": "daily", "time": "02:00"}]
+        self.write_state(next_due="2024-01-02T02:00:00", schedules=schedules)
+        with patch.object(schedule, "local_now", return_value=datetime(2024, 1, 6, 8)), \
+                patch.object(schedule, "run_command", side_effect=[0, 0]) as run:
+            self.assertEqual(schedule.run_due(), 0)
+            self.assertEqual(schedule.read_state()["next_due"], "2024-01-07T02:00:00")
+            self.assertEqual(schedule.run_due(), 0)
+        self.assertEqual(run.call_args_list, [call("routine-upload-dry"), call("routine")])
+
+    def test_invalid_schedule_configuration_is_rejected(self):
+        for value in ([], [{"frequency": "daily", "time": "24:00"}],
+                      [{"frequency": "weekly", "time": "02:00", "weekday": "tue"}],
+                      [{"frequency": "monthly", "time": "02:00", "day": True}],
+                      [{"frequency": "monthly", "time": "02:00", "day": 32}],
+                      [{"frequency": [], "time": "02:00"}]):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                schedule.validate_schedules(value)
 
     def test_missed_run_executes_once_and_advances_schedule(self):
         self.write_state()
@@ -41,7 +76,7 @@ class ScheduleTest(unittest.TestCase):
              patch.object(schedule, "run_command", side_effect=[0, 0]) as run:
             self.assertEqual(schedule.run_due(), 0)
             self.assertEqual(run.call_args_list, [call("routine-upload-dry"), call("routine")])
-            self.assertEqual(schedule.read_state()["next_due"], "2024-01-12")
+            self.assertEqual(schedule.read_state()["next_due"], "2024-01-12T02:00:00")
             self.assertEqual(schedule.run_due(), 0)
             self.assertEqual(run.call_count, 2)
 
@@ -55,7 +90,7 @@ class ScheduleTest(unittest.TestCase):
             now.return_value = datetime(2024, 1, 5, 2, 0)
             self.assertEqual(schedule.run_due(), 0)
             self.assertEqual(run.call_args_list, [call("routine-upload-dry"), call("routine")])
-            self.assertEqual(schedule.read_state()["next_due"], "2024-01-12")
+            self.assertEqual(schedule.read_state()["next_due"], "2024-01-12T02:00:00")
             self.assertEqual(schedule.run_due(), 0)
             self.assertEqual(run.call_count, 2)
 
@@ -104,7 +139,7 @@ class ScheduleTest(unittest.TestCase):
                  SimpleNamespace(returncode=0), SimpleNamespace(returncode=0),
              ]):
             schedule.install()
-        self.assertEqual(schedule.read_state()["next_due"], "2024-01-12")
+        self.assertEqual(schedule.read_state()["next_due"], "2024-01-12T02:00:00")
         self.assertIsNone(schedule.read_state()["last_successful"])
         agent = plistlib.loads(self.agent.read_bytes())
         self.assertEqual(agent["StartCalendarInterval"], {"Weekday": 5, "Hour": 2, "Minute": 0})
@@ -156,6 +191,53 @@ class ScheduleTest(unittest.TestCase):
         original = plistlib.dumps(agent)
         self.agent.write_bytes(original)
         return original
+
+    def test_schedule_update_migrates_legacy_state(self):
+        self.prepare_existing_agent()
+        schedules = [{"frequency": "weekly", "weekday": "tuesday", "time": "02:00"},
+                     {"frequency": "weekly", "weekday": "friday", "time": "02:00"}]
+        with patch.object(schedule.sys, "platform", "darwin"), \
+             patch.object(schedule, "load_settings", return_value={"schedules": schedules}), \
+             patch.object(schedule, "local_now", return_value=datetime(2024, 1, 6, 8)), \
+             patch.object(schedule.subprocess, "run",
+                          return_value=SimpleNamespace(returncode=0, stdout="/old/python")):
+            schedule.update_schedule()
+        self.assertEqual(schedule.read_state()["next_due"], "2024-01-09T02:00:00")
+        self.assertEqual(schedule.read_state()["schedules"], schedules)
+        agent = plistlib.loads(self.agent.read_bytes())
+        self.assertEqual(agent["StartCalendarInterval"], [
+            {"Weekday": 2, "Hour": 2, "Minute": 0}, {"Weekday": 5, "Hour": 2, "Minute": 0}])
+        self.assertEqual(agent["ProgramArguments"][2], "/old/python")
+
+    def test_schedule_update_rolls_back_agent_and_state_on_failure(self):
+        original_agent = self.prepare_existing_agent()
+        original_state = self.state.read_bytes()
+        schedules = [{"frequency": "daily", "time": "02:00"}]
+        ok = SimpleNamespace(returncode=0, stdout="/old/python")
+        error = subprocess.CalledProcessError(1, ["launchctl", "bootstrap"])
+        with patch.object(schedule.sys, "platform", "darwin"), \
+             patch.object(schedule, "load_settings", return_value={"schedules": schedules}), \
+             patch.object(schedule, "local_now", return_value=datetime(2024, 1, 6, 8)), \
+             patch.object(schedule.subprocess, "run", side_effect=[
+                 ok, ok, ok, error, SimpleNamespace(returncode=1), ok, ok,
+             ]):
+            with self.assertRaisesRegex(RuntimeError, "previous launch agent and state were restored"):
+                schedule.update_schedule()
+        self.assertEqual(self.agent.read_bytes(), original_agent)
+        self.assertEqual(self.state.read_bytes(), original_state)
+
+    def test_schedule_update_refuses_missed_occurrence(self):
+        self.prepare_existing_agent()
+        original_state = self.state.read_bytes()
+        with patch.object(schedule.sys, "platform", "darwin"), \
+             patch.object(schedule, "load_settings", return_value={"schedules": [
+                 {"frequency": "daily", "time": "02:00"}]}), \
+             patch.object(schedule, "local_now", return_value=datetime(2024, 1, 12, 3)), \
+             patch.object(schedule.subprocess, "run") as run:
+            with self.assertRaisesRegex(RuntimeError, "routine is due"):
+                schedule.update_schedule()
+        run.assert_not_called()
+        self.assertEqual(self.state.read_bytes(), original_state)
 
     def test_runtime_update_preserves_schedule_and_state(self):
         original = self.prepare_existing_agent()

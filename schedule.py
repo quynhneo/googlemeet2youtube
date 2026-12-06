@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Install and run the macOS weekly routine scheduler."""
+"""Install and run the configurable macOS routine scheduler."""
 from __future__ import annotations
 
 import argparse
+import calendar
 import fcntl
 import json
 import os
@@ -11,7 +12,7 @@ import subprocess
 import sys
 import tempfile
 from contextlib import contextmanager
-from datetime import date, datetime, timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from auth import CLIENT_SECRET, TOKEN, UPLOADED_LOG
@@ -23,21 +24,72 @@ STATE_FILE = DATA_DIR / "schedule_state.json"
 LOCK_FILE = DATA_DIR / "schedule.lock"
 AGENT_FILE = Path.home() / "Library" / "LaunchAgents" / f"{LABEL}.plist"
 LOG_DIR = DATA_DIR / "logs"
+DEFAULT_SCHEDULES = [{"frequency": "weekly", "weekday": "friday", "time": "02:00"}]
+WEEKDAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
 
 
 def local_now():
     return datetime.now().astimezone()
 
 
-def next_friday(now):
-    day = now.date() + timedelta(days=(4 - now.weekday()) % 7)
-    if day == now.date() and (now.hour, now.minute) >= (2, 0):
-        day += timedelta(days=7)
-    return day
+def validate_schedules(schedules):
+    if not isinstance(schedules, list) or not schedules:
+        raise ValueError("schedules must be a nonempty list.")
+    for entry in schedules:
+        if not isinstance(entry, dict):
+            raise ValueError("Each schedule must be an object.")
+        frequency = entry.get("frequency")
+        allowed = {"daily": {"frequency", "time"}, "weekly": {"frequency", "time", "weekday"},
+                   "monthly": {"frequency", "time", "day"}}
+        if not isinstance(frequency, str) or frequency not in allowed or set(entry) != allowed[frequency]:
+            raise ValueError("Each schedule needs frequency, time, and the appropriate weekday or day.")
+        value = entry["time"]
+        if not isinstance(value, str) or len(value) != 5 or value[2] != ":" or \
+                not value[:2].isascii() or not value[:2].isdigit() or \
+                not value[3:].isascii() or not value[3:].isdigit() or \
+                int(value[:2]) > 23 or int(value[3:]) > 59:
+            raise ValueError("Schedule time must be in 24-hour HH:MM format.")
+        if frequency == "weekly" and entry["weekday"] not in WEEKDAYS:
+            raise ValueError("Weekly weekday must be a lowercase English weekday name.")
+        if frequency == "monthly" and (type(entry["day"]) is not int or not 1 <= entry["day"] <= 31):
+            raise ValueError("Monthly day must be an integer from 1 through 31.")
+    return schedules
 
 
-def due(next_date, now):
-    return now.date() > next_date or (now.date() == next_date and (now.hour, now.minute) >= (2, 0))
+def configured_schedules():
+    settings = load_settings()
+    if settings is None:
+        raise RuntimeError("Private configuration is required before scheduling.")
+    return validate_schedules(settings.get("schedules", DEFAULT_SCHEDULES))
+
+
+def next_occurrence(schedules, now):
+    now = now.replace(tzinfo=None)
+    candidates = []
+    for entry in validate_schedules(schedules):
+        hour, minute = map(int, entry["time"].split(":"))
+        today = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+        if entry["frequency"] == "daily":
+            candidate = today if today > now else today + timedelta(days=1)
+        elif entry["frequency"] == "weekly":
+            days = (WEEKDAYS.index(entry["weekday"]) - today.weekday()) % 7
+            candidate = today + timedelta(days=days)
+            if candidate <= now:
+                candidate += timedelta(days=7)
+        else:
+            day = min(entry["day"], calendar.monthrange(now.year, now.month)[1])
+            candidate = today.replace(day=day)
+            if candidate <= now:
+                year = now.year + (now.month == 12)
+                month = now.month % 12 + 1
+                day = min(entry["day"], calendar.monthrange(year, month)[1])
+                candidate = today.replace(year=year, month=month, day=day)
+        candidates.append(candidate)
+    return min(candidates)
+
+
+def due(next_due, now):
+    return now.replace(tzinfo=None) >= next_due
 
 
 def save_state(state):
@@ -60,11 +112,24 @@ def read_state():
     if not isinstance(state, dict) or state.get("status") not in {"idle", "running", "failed"}:
         raise ValueError(f"Invalid scheduler state in {STATE_FILE}")
     try:
-        next_date = date.fromisoformat(state["next_due"])
+        value = state["next_due"]
+        next_due = datetime.fromisoformat(value)
     except (KeyError, TypeError, ValueError) as exc:
-        raise ValueError(f"Invalid next due date in {STATE_FILE}") from exc
-    if next_date.weekday() != 4:
-        raise ValueError(f"Next due date in {STATE_FILE} must be a Friday.")
+        raise ValueError(f"Invalid next due time in {STATE_FILE}") from exc
+    if next_due.tzinfo is not None:
+        raise ValueError(f"Next due time in {STATE_FILE} must be local wall time.")
+    if "schedules" not in state:
+        if len(value) != 10 or next_due.weekday() != 4:
+            raise ValueError(f"Legacy next due date in {STATE_FILE} must be a Friday.")
+        state["schedules"] = [dict(entry) for entry in DEFAULT_SCHEDULES]
+        next_due = next_due.replace(hour=2)
+        state["next_due"] = next_due.isoformat()
+    else:
+        validate_schedules(state["schedules"])
+        if len(value) == 10:
+            raise ValueError(f"Next due time in {STATE_FILE} must include a time.")
+    if next_occurrence(state["schedules"], next_due - timedelta(microseconds=1)) != next_due:
+        raise ValueError(f"Next due time in {STATE_FILE} does not match the saved schedules.")
     return state
 
 
@@ -119,11 +184,11 @@ def run_due():
             print("A previous routine failed or was interrupted; inspect YouTube and the logs before resetting.", file=sys.stderr)
             return 1
         now = local_now()
-        next_date = datetime.strptime(state["next_due"], "%Y-%m-%d").date()
-        if not due(next_date, now):
-            print(f"Routine not due; next scheduled date: {next_date}.")
+        next_time = datetime.fromisoformat(state["next_due"])
+        if not due(next_time, now):
+            print(f"Routine not due; next scheduled time: {next_time}.")
             return 0
-        print(f"Checking readiness for the routine due {next_date}.", flush=True)
+        print(f"Checking readiness for the routine due {next_time}.", flush=True)
         if run_command("routine-upload-dry"):
             print("Read-only readiness check failed; it will be retried.", file=sys.stderr)
             if state.get("notified_due") != state["next_due"]:
@@ -145,9 +210,9 @@ def run_due():
         completed = local_now()
         state["status"] = "idle"
         state["last_successful"] = completed.isoformat()
-        state["next_due"] = next_friday(completed).isoformat()
+        state["next_due"] = next_occurrence(state["schedules"], completed).isoformat()
         save_state(state)
-        print(f"Routine completed; next scheduled date: {state['next_due']}.", flush=True)
+        print(f"Routine completed; next scheduled time: {state['next_due']}.", flush=True)
         return 0
 
 
@@ -164,7 +229,20 @@ def reset_failed():
         print("Failure reset. The next scheduled check will retry if the routine is due.")
 
 
-def agent_configuration():
+def calendar_intervals(schedules):
+    intervals = []
+    for entry in validate_schedules(schedules):
+        hour, minute = map(int, entry["time"].split(":"))
+        interval = {"Hour": hour, "Minute": minute}
+        if entry["frequency"] == "weekly":
+            interval["Weekday"] = (WEEKDAYS.index(entry["weekday"]) + 1) % 7
+        if interval not in intervals:
+            intervals.append(interval)
+    return intervals[0] if len(intervals) == 1 else intervals
+
+
+def agent_configuration(schedules=None):
+    schedules = validate_schedules(schedules if schedules is not None else DEFAULT_SCHEDULES)
     return {
         "Label": LABEL,
         "ProgramArguments": ["/usr/bin/caffeinate", "-i", sys.executable, str(Path(__file__).resolve()), "run-due"],
@@ -174,7 +252,7 @@ def agent_configuration():
             "MPLBACKEND": "Agg",
             "PYTHONUNBUFFERED": "1",
         },
-        "StartCalendarInterval": {"Weekday": 5, "Hour": 2, "Minute": 0},
+        "StartCalendarInterval": calendar_intervals(schedules),
         "StartInterval": 900,
         "RunAtLoad": True,
         "Umask": 0o077,
@@ -183,16 +261,16 @@ def agent_configuration():
     }
 
 
-def write_agent_bytes(data):
+def write_file_bytes(path, data):
     temporary_path = None
     try:
-        with tempfile.NamedTemporaryFile(mode="wb", dir=AGENT_FILE.parent,
+        with tempfile.NamedTemporaryFile(mode="wb", dir=path.parent,
                                          prefix=".scheduler-runtime-", delete=False) as handle:
             temporary_path = Path(handle.name)
             handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
-        temporary_path.replace(AGENT_FILE)
+        temporary_path.replace(path)
     finally:
         if temporary_path is not None:
             temporary_path.unlink(missing_ok=True)
@@ -210,7 +288,7 @@ def update_runtime():
         state = read_state()
         if state["status"] != "idle":
             raise RuntimeError("Resolve the previous scheduler failure before changing its runtime.")
-        if due(date.fromisoformat(state["next_due"]), local_now()):
+        if due(datetime.fromisoformat(state["next_due"]), local_now()):
             raise RuntimeError("The scheduled routine is due; let it complete before changing its runtime.")
         original_state = STATE_FILE.read_bytes()
         original = AGENT_FILE.read_bytes()
@@ -225,7 +303,7 @@ def update_runtime():
                 or args[3:] != [str(Path(__file__).resolve()), "run-due"]
                 or not isinstance(environment, dict)
                 or environment.get("GOOGLEMEET2YOUTUBE_HOME") != str(DATA_DIR.resolve())
-                or agent.get("StartCalendarInterval") != {"Weekday": 5, "Hour": 2, "Minute": 0}
+                or agent.get("StartCalendarInterval") != calendar_intervals(state["schedules"])
                 or agent.get("RunAtLoad") is not True or agent.get("StartInterval") != 900):
             raise RuntimeError("The existing launch agent does not match this project; it was not changed.")
         domain = f"gui/{os.getuid()}"
@@ -276,7 +354,7 @@ def update_runtime():
                                             check=False).returncode == 0
                     if loaded:
                         subprocess.run(["/bin/launchctl", "bootout", service], check=True)
-                    write_agent_bytes(original)
+                    write_file_bytes(AGENT_FILE, original)
                     subprocess.run(["/bin/launchctl", "bootstrap", domain, str(AGENT_FILE)], check=True)
                     subprocess.run(["/bin/launchctl", "print", service], check=True, stdout=subprocess.DEVNULL)
                 except (OSError, subprocess.CalledProcessError) as rollback_error:
@@ -287,6 +365,94 @@ def update_runtime():
             if candidate is not None:
                 candidate.unlink(missing_ok=True)
         print(f"Launch agent updated to {sys.executable}; previous configuration backed up at {backup}.")
+
+
+def update_schedule():
+    if sys.platform != "darwin":
+        raise RuntimeError("The launchd scheduler can only be updated on macOS.")
+    schedules = configured_schedules()
+    with scheduler_lock() as acquired:
+        if not acquired:
+            raise RuntimeError("The scheduled routine is still running.")
+        state = read_state()
+        if state["status"] != "idle":
+            raise RuntimeError("Resolve the previous scheduler failure before changing its schedule.")
+        now = local_now()
+        if due(datetime.fromisoformat(state["next_due"]), now):
+            raise RuntimeError("The scheduled routine is due; let it complete before changing its schedule.")
+        original_state = STATE_FILE.read_bytes()
+        original_agent = AGENT_FILE.read_bytes()
+        agent = plistlib.loads(original_agent)
+        args = agent.get("ProgramArguments") if isinstance(agent, dict) else None
+        environment = agent.get("EnvironmentVariables") if isinstance(agent, dict) else None
+        if (not isinstance(agent, dict) or agent.get("Label") != LABEL or
+                not isinstance(args, list) or len(args) != 5 or args[:2] != ["/usr/bin/caffeinate", "-i"] or
+                not isinstance(args[2], str) or args[3:] != [str(Path(__file__).resolve()), "run-due"] or
+                not isinstance(environment, dict) or environment.get("GOOGLEMEET2YOUTUBE_HOME") != str(DATA_DIR.resolve()) or
+                agent.get("StartCalendarInterval") != calendar_intervals(state["schedules"]) or
+                agent.get("RunAtLoad") is not True or agent.get("StartInterval") != 900):
+            raise RuntimeError("The existing launch agent does not match this project; it was not changed.")
+        domain = f"gui/{os.getuid()}"
+        service = f"{domain}/{LABEL}"
+        active = subprocess.run(["/bin/launchctl", "print", service], check=True, capture_output=True, text=True)
+        if args[2] not in active.stdout:
+            raise RuntimeError("The loaded launch agent does not match its saved configuration.")
+        if schedules == state["schedules"]:
+            print("The configured schedule is already active.")
+            return
+        agent["StartCalendarInterval"] = calendar_intervals(schedules)
+        state["schedules"] = schedules
+        state["next_due"] = next_occurrence(schedules, now).isoformat()
+        state["notified_due"] = None
+        candidate = None
+        backups = []
+        stopped = False
+        try:
+            for kind, content in (("agent", original_agent), ("state", original_state)):
+                with tempfile.NamedTemporaryFile(mode="wb", dir=DATA_DIR, prefix=f"schedule-{kind}-backup-",
+                                                 delete=False) as handle:
+                    backups.append(Path(handle.name))
+                    handle.write(content)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+            with tempfile.NamedTemporaryFile(mode="wb", dir=AGENT_FILE.parent,
+                                             prefix=".scheduler-update-", delete=False) as handle:
+                candidate = Path(handle.name)
+                plistlib.dump(agent, handle)
+                handle.flush()
+                os.fsync(handle.fileno())
+            subprocess.run(["/usr/bin/plutil", "-lint", str(candidate)], check=True)
+            if AGENT_FILE.read_bytes() != original_agent or STATE_FILE.read_bytes() != original_state:
+                raise RuntimeError("The scheduler changed during validation; it was not replaced.")
+            subprocess.run(["/bin/launchctl", "bootout", service], check=True)
+            stopped = True
+            candidate.replace(AGENT_FILE)
+            candidate = None
+            save_state(state)
+            subprocess.run(["/bin/launchctl", "bootstrap", domain, str(AGENT_FILE)], check=True)
+            active = subprocess.run(["/bin/launchctl", "print", service], check=True, capture_output=True, text=True)
+            if args[2] not in active.stdout:
+                raise RuntimeError("The reloaded launch agent is not using the expected Python.")
+        except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as exc:
+            if stopped:
+                try:
+                    loaded = subprocess.run(["/bin/launchctl", "print", service],
+                                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                            check=False).returncode == 0
+                    if loaded:
+                        subprocess.run(["/bin/launchctl", "bootout", service], check=True)
+                    write_file_bytes(AGENT_FILE, original_agent)
+                    write_file_bytes(STATE_FILE, original_state)
+                    subprocess.run(["/bin/launchctl", "bootstrap", domain, str(AGENT_FILE)], check=True)
+                    subprocess.run(["/bin/launchctl", "print", service], check=True, stdout=subprocess.DEVNULL)
+                except (OSError, subprocess.CalledProcessError) as rollback_error:
+                    raise RuntimeError(f"Schedule update and rollback failed; restore private backups: {backups}.") from rollback_error
+                raise RuntimeError("Schedule update failed; the previous launch agent and state were restored.") from exc
+            raise
+        finally:
+            if candidate is not None:
+                candidate.unlink(missing_ok=True)
+        print(f"Schedule updated. Next run: {state['next_due']} local time; private backups: {backups}.")
 
 
 def install():
@@ -305,7 +471,9 @@ def install():
     LOG_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
     LOG_DIR.chmod(0o700)
     AGENT_FILE.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    state = {"next_due": next_friday(local_now()).isoformat(), "last_successful": None,
+    schedules = configured_schedules()
+    state = {"next_due": next_occurrence(schedules, local_now()).isoformat(), "schedules": schedules,
+             "last_successful": None,
              "status": "idle", "notified_due": None}
     descriptor = os.open(STATE_FILE, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
@@ -315,7 +483,7 @@ def install():
         descriptor = os.open(AGENT_FILE, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         agent_created = True
         with os.fdopen(descriptor, "wb") as handle:
-            plistlib.dump(agent_configuration(), handle)
+            plistlib.dump(agent_configuration(schedules), handle)
         subprocess.run(["/usr/bin/plutil", "-lint", str(AGENT_FILE)], check=True)
         subprocess.run(["/bin/launchctl", "bootstrap", domain, str(AGENT_FILE)], check=True)
     except (OSError, subprocess.CalledProcessError):
@@ -328,18 +496,20 @@ def install():
         raise
     subprocess.run(["/bin/launchctl", "print", f"{domain}/{LABEL}"], check=True,
                    stdout=subprocess.DEVNULL)
-    print(f"Installed. First scheduled run: {state['next_due']} at 02:00 local time.")
+    print(f"Installed. First scheduled run: {state['next_due']} local time.")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=["install", "update-runtime", "run-due", "reset-failed"])
+    parser.add_argument("command", choices=["install", "update-runtime", "update-schedule", "run-due", "reset-failed"])
     args = parser.parse_args()
     try:
         if args.command == "install":
             install()
         elif args.command == "update-runtime":
             update_runtime()
+        elif args.command == "update-schedule":
+            update_schedule()
         elif args.command == "run-due":
             raise SystemExit(run_due())
         else:

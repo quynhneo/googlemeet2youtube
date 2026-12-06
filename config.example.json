@@ -2,6 +2,9 @@
   "timezone": "UTC",
   "archive_folder": "conference_records",
   "minimum_attendees": 4,
+  "schedules": [
+    {"frequency": "weekly", "weekday": "friday", "time": "02:00"}
+  ],
   "routing_rules": [
     {
       "attendee": "Example Host",
