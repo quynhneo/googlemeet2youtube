@@ -252,6 +252,13 @@ class UploadWorkflowTest(ConfiguredTest):
 
 
 class MeetArchiveTest(ConfiguredTest):
+    def test_analysis_uses_configured_minimum_attendees(self):
+        meetings = {("2024-01-02", "10:00", "record/one"): {"Alex", "Sam"}}
+        with patch.object(ytmanage, "MINIMUM_ATTENDEES", 2):
+            attendees, dates = ytmanage.attendance_by_date(meetings)
+        self.assertEqual(dates, {"2024-01-02"})
+        self.assertEqual(set(attendees), {"Alex", "Sam"})
+
     def test_duplicate_archive_folders_are_not_selected_arbitrarily(self):
         files = paginated_resource({None: [
             {"files": [{"id": "first"}], "nextPageToken": "next"},
