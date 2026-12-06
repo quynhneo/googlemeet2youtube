@@ -1,0 +1,14 @@
+.venv/
+__pycache__/
+client_secret*.json
+token.json
+.token-*
+downloads/
+uploaded.json
+uploaded.json.lock
+.uploaded-*
+attendance_chart.png
+config.json
+.env
+*.csv
+conference_records_*.json
