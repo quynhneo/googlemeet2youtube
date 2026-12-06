@@ -4,6 +4,9 @@ Manage recordings, playlists, and attendance archives with the Google Drive,
 Meet, and YouTube APIs. Credentials, personal settings, and upload history are
 kept outside this source checkout.
 
+The `v1.0` Git tag identifies the project version before the launchd scheduler
+was added.
+
 ## Setup
 
 1. Use a supported Python version (3.11 or newer recommended) and install:
@@ -42,8 +45,32 @@ python ytmanage.py playlist list
 Batch uploads are dry runs unless `--confirm` is supplied. The full `routine`
 uploads recordings and archives conference records; it does not generate an
 attendance chart. Review the dry run before enabling it. An external scheduler
-is required. For unattended operation, authorize interactively first; the
-routine will not open a browser if authentication fails.
+is required on platforms other than macOS. For unattended operation, authorize
+interactively first; the routine will not open a browser if authentication fails.
+
+## macOS schedule
+
+Run `python schedule.py install` once from the configured environment. It
+installs a per-user launchd agent for Friday at 2:00 a.m. in the Mac's local
+timezone. The first run is the next Friday after installation. The agent checks
+again at login and every 15 minutes, so an occurrence missed while powered off
+is run after the next login. A Mac that is asleep wakes only when the user or
+system wakes it; the agent does not turn on the computer. The user must be
+logged in, and the computer must be online.
+
+The job runs a read-only readiness check followed by `routine`, not attendance
+analysis. It prevents idle sleep while running and writes private logs under
+`~/.config/googlemeet2youtube/logs` (or the configured private directory).
+If readiness fails, it retries at the next check. If the routine fails or is
+interrupted, automatic retries pause to avoid a duplicate video upload. Inspect
+YouTube, the upload log, and the error log before running
+`python schedule.py reset-failed`; the next check will then retry. If the upload
+lock remains after an interruption, remove it only after confirming no upload
+process is running. Notifications may need to be allowed in macOS settings.
+
+To check the loaded agent, run
+`launchctl print gui/$(id -u)/com.googlemeet2youtube.routine`. If the project or
+Python environment moves, its launch agent paths must be updated.
 
 Recordings are matched to Meet conferences by Drive file ID. Ordered routing
 rules select the first matching participant and playlist; unmatched recordings
@@ -63,5 +90,5 @@ a stale upload lock until confirming no upload process is running.
 
 ## Tests
 
-Run `MPLBACKEND=Agg python -m unittest -v test_ytmanage test_attendance_chart`.
+Run `MPLBACKEND=Agg python -m unittest -v test_ytmanage test_attendance_chart test_schedule`.
 Tests use synthetic data and mocked APIs; they do not upload videos.
