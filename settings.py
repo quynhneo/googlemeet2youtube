@@ -32,6 +32,22 @@ def load_settings():
     minimum = settings.get("minimum_attendees", 4)
     if not isinstance(minimum, int) or isinstance(minimum, bool) or minimum < 1:
         raise ValueError("minimum_attendees must be a positive integer.")
+    notifications = settings.get("email_notifications", {})
+    if not isinstance(notifications, dict):
+        raise ValueError("email_notifications must be an object.")
+    for key in ("enabled", "test_mode"):
+        if not isinstance(notifications.get(key, False), bool):
+            raise ValueError(f"email_notifications.{key} must be true or false.")
+    recipients = notifications.get("test_recipients", [])
+    if not isinstance(recipients, list) or any(
+        not isinstance(address, str) or "@" not in address for address in recipients
+    ):
+        raise ValueError("email_notifications.test_recipients must be a list of email addresses.")
+    window = notifications.get("event_window_hours", 6)
+    if not isinstance(window, int) or isinstance(window, bool) or not 1 <= window <= 24:
+        raise ValueError("email_notifications.event_window_hours must be an integer from 1 to 24.")
+    if notifications.get("test_mode", True) and notifications.get("enabled") and not recipients:
+        raise ValueError("email_notifications.test_recipients is required while test_mode is on.")
     playlist_ids = {}
     for rule in rules:
         name, playlist_id = rule["playlist_name"], rule["playlist_id"]

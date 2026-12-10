@@ -110,6 +110,32 @@ Recordings are held in memory during transfer. If an upload succeeds but its
 response or local log write fails, check YouTube before retrying. Do not delete
 a stale upload lock until confirming no upload process is running.
 
+## Email notifications
+
+After each successful upload, the routine can email the YouTube link to the
+guests of the matching Google Calendar event. The event is found by the Meet
+meeting code within `event_window_hours` of the recording start, on the
+authorized account's primary calendar. Declined guests are included; the
+organizer and rooms are excluded. Recipients are sent as Bcc. Add to the private
+`config.json`:
+
+```json
+"email_notifications": {
+  "enabled": true,
+  "test_mode": true,
+  "test_recipients": ["you@example.com"],
+  "event_window_hours": 6
+}
+```
+
+While `test_mode` is true (the default), only `test_recipients` receive the
+email, with a `[TEST]` note listing who would have received it. Set it to
+`false` to email the real attendees. Each video is emailed once; a failed send
+never fails the upload and is retried on the next routine run. Enable the
+Google Calendar and Gmail APIs in the Cloud project, add the
+`calendar.readonly` and `gmail.send` scopes to the consent screen, then run
+`python ytmanage.py auth` again to grant them.
+
 ## Tests
 
 Run `MPLBACKEND=Agg python -m unittest -v test_ytmanage test_attendance_chart test_schedule`.

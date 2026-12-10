@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import csv
 import io
 import itertools
@@ -11,6 +12,7 @@ import os
 import sys
 import tempfile
 from contextlib import contextmanager
+from email.message import EmailMessage
 from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -24,7 +26,8 @@ from matplotlib.patches import Rectangle
 from googleapiclient.errors import HttpError
 from googleapiclient.http import MediaFileUpload, MediaIoBaseDownload, MediaIoBaseUpload, MediaInMemoryUpload
 
-from auth import UPLOADED_LOG, drive_service, get_credentials, meet_service, youtube_service
+from auth import (UPLOADED_LOG, calendar_service, drive_service, get_credentials, gmail_service,
+                  meet_service, youtube_service)
 from settings import CONFIG_FILE, DATA_DIR, load_settings
 
 SETTINGS = load_settings()
@@ -489,27 +492,140 @@ def analyze_attendance_archive(args) -> None:
     plt.close(fig)
 
 
-def get_recording_context(meet, file_id: str) -> tuple[set[str], str | None]:
-    """Match the Drive file to the Meet recording and return its attendees and start."""
+def find_recording_record(meet, file_id: str) -> tuple[dict, dict] | None:
+    """Return the (conference record, recording) whose Drive destination is file_id."""
     records_resource = meet.conferenceRecords()
     recordings_resource = records_resource.recordings()
     for record in api_items(records_resource, "conferenceRecords", pageSize=100):
         recordings = api_items(recordings_resource, "recordings", parent=record["name"], pageSize=100)
         matching = next((recording for recording in recordings
                          if recording.get("driveDestination", {}).get("file") == file_id), None)
-        if not matching:
+        if matching:
+            return record, matching
+    return None
+
+
+def get_recording_context(meet, file_id: str) -> tuple[set[str], str | None]:
+    """Match the Drive file to the Meet recording and return its attendees and start."""
+    found = find_recording_record(meet, file_id)
+    if not found:
+        print(f"Warning: no Meet conference matched Drive file {file_id}; using unsorted.", file=sys.stderr)
+        return set(), None
+    record, matching = found
+    participants = api_items(meet.conferenceRecords().participants(), "participants",
+                             parent=record["name"], pageSize=250)
+    names = set()
+    for participant in participants:
+        who = (participant.get("signedinUser") or participant.get("anonymousUser")
+               or participant.get("phoneUser") or {}).get("displayName", "")
+        if who and who not in EXCLUDED_PARTICIPANTS:
+            names.add(who)
+    return names, matching.get("startTime") or record.get("startTime")
+
+
+def get_meeting_code(meet, file_id: str) -> str | None:
+    found = find_recording_record(meet, file_id)
+    if not found or not found[0].get("space"):
+        return None
+    return meet.spaces().get(name=found[0]["space"]).execute().get("meetingCode")
+
+
+def find_calendar_event(cal, meeting_code: str, start: str, window_hours: int) -> dict | None:
+    """Find the event whose Meet conference ID matches, closest to the recording start."""
+    start_time = parse_api_time(start)
+    window = timedelta(hours=window_hours)
+    events = api_items(cal.events(), "items", calendarId="primary",
+                       timeMin=(start_time - window).isoformat(), timeMax=(start_time + window).isoformat(),
+                       singleEvents=True, orderBy="startTime", maxResults=250)
+    matches = [event for event in events
+               if (event.get("conferenceData") or {}).get("conferenceId") == meeting_code]
+
+    def distance(event: dict) -> float:
+        scheduled = event.get("start", {}).get("dateTime")
+        return abs((parse_api_time(scheduled) - start_time).total_seconds()) if scheduled else float("inf")
+
+    return min(matches, key=distance, default=None)
+
+
+def event_attendee_emails(event: dict) -> list[str]:
+    """Attendee emails including declined guests, excluding the organizer and rooms."""
+    organizer = (event.get("organizer") or {}).get("email", "").lower()
+    emails = {}
+    for attendee in event.get("attendees", []):
+        email = attendee.get("email", "").strip().lower()
+        if not email or attendee.get("resource") or attendee.get("organizer") \
+                or attendee.get("self") or email == organizer:
             continue
-        participants = api_items(records_resource.participants(), "participants",
-                                 parent=record["name"], pageSize=250)
-        names = set()
-        for participant in participants:
-            who = (participant.get("signedinUser") or participant.get("anonymousUser")
-                   or participant.get("phoneUser") or {}).get("displayName", "")
-            if who and who not in EXCLUDED_PARTICIPANTS:
-                names.add(who)
-        return names, matching.get("startTime") or record.get("startTime")
-    print(f"Warning: no Meet conference matched Drive file {file_id}; using unsorted.", file=sys.stderr)
-    return set(), None
+        emails[email] = None
+    return sorted(emails)
+
+
+def send_video_link_email(gmail, recipients: list[str], title: str, url: str, note: str = "") -> None:
+    message = EmailMessage()
+    message["Bcc"] = ", ".join(recipients)
+    message["Subject"] = f"Recording: {title}"
+    message.set_content(f"{note}{title}\n\n{url}\n")
+    encoded = base64.urlsafe_b64encode(message.as_bytes()).decode()
+    gmail.users().messages().send(userId="me", body={"raw": encoded}).execute()
+
+
+def notify_attendees(gmail, cal, meet, file_id: str, recording_start: str | None,
+                     title: str, video_id: str) -> str | None:
+    """Email the video link. Returns 'live', 'test', or None when there is nobody to notify."""
+    options = SETTINGS.get("email_notifications", {})
+    meeting_code = get_meeting_code(meet, file_id)
+    if not meeting_code or not recording_start:
+        print("No Meet code or start time for this recording; no email sent.", file=sys.stderr)
+        return None
+    event = find_calendar_event(cal, meeting_code, recording_start, options.get("event_window_hours", 6))
+    if event is None:
+        print(f"No calendar event matched meeting {meeting_code}; no email sent.", file=sys.stderr)
+        return None
+    attendees = event_attendee_emails(event)
+    if not attendees:
+        return None
+    url = f"https://youtu.be/{video_id}"
+    if options.get("test_mode", True):
+        note = (f"[TEST] In live mode this would be sent to {len(attendees)} attendee(s):\n"
+                + "\n".join(attendees) + "\n\n")
+        send_video_link_email(gmail, options["test_recipients"], title, url, note)
+        print(f"Test email sent to {', '.join(options['test_recipients'])}.")
+        return "test"
+    send_video_link_email(gmail, attendees, title, url)
+    print(f"Emailed {len(attendees)} attendee(s).")
+    return "live"
+
+
+def notify_uploaded_video(uploaded: dict, file_id: str, recording_start: str | None, title: str) -> None:
+    """Send the link once per video; failures are recorded and never fail the upload."""
+    if not SETTINGS.get("email_notifications", {}).get("enabled"):
+        return
+    entry = uploaded["uploads"][file_id]
+    if entry.get("notified"):
+        return
+    try:
+        result = notify_attendees(gmail_service(interactive=False), calendar_service(interactive=False),
+                                  meet_service(interactive=False), file_id, recording_start, title,
+                                  entry["video_id"])
+    except (HttpError, OSError, RuntimeError, SystemExit) as exc:
+        print(f"Email notification failed: {exc}", file=sys.stderr)
+        entry["notified"] = False
+    else:
+        entry["notified"] = result or "skipped"
+    save_uploaded(uploaded)
+
+
+def retry_failed_notifications(uploaded: dict) -> None:
+    """Retry emails that failed earlier (marked notified == False)."""
+    meet = meet_service(interactive=False)
+    for file_id, entry in list(uploaded["uploads"].items()):
+        if entry.get("notified") is not False or not entry.get("video_id"):
+            continue
+        start = None
+        found = find_recording_record(meet, file_id)
+        if found:
+            start = found[1].get("startTime") or found[0].get("startTime")
+        notify_uploaded_video(uploaded, file_id, start, entry.get("name", file_id))
 
 
 def playlist_name_for_participants(participants: set[str]) -> str:
@@ -880,6 +996,15 @@ def routine_upload_dry_test(args) -> None:
         title = title_for_recording(video, participants, recording_start)
         playlist_name = playlist_name_for_participants(participants)
         print(f"  {title[:50]:50} → {playlist_name}")
+        if SETTINGS.get("email_notifications", {}).get("enabled") and recording_start:
+            code = get_meeting_code(meet, video["id"])
+            event = code and find_calendar_event(
+                calendar_service(interactive=False), code, recording_start,
+                SETTINGS["email_notifications"].get("event_window_hours", 6))
+            count = len(event_attendee_emails(event)) if event else 0
+            print(f"    email: {count} attendee(s) from calendar"
+                  + (" (test mode: sent only to test recipients)"
+                     if SETTINGS["email_notifications"].get("test_mode", True) else ""))
 
     print(f"\nDry run complete. {len(new_videos)} video(s) would be uploaded.")
 
@@ -899,6 +1024,8 @@ def _routine_upload(args) -> None:
     meet = meet_service(interactive=False)
     uploaded = load_uploaded()
     resume_pending_playlists(yt, uploaded)
+    if SETTINGS.get("email_notifications", {}).get("enabled"):
+        retry_failed_notifications(uploaded)
     before_migration = json.dumps(uploaded, sort_keys=True)
     last_uploaded_time = routine_watermark(drive, uploaded)
     if json.dumps(uploaded, sort_keys=True) != before_migration:
@@ -932,7 +1059,10 @@ def _routine_upload(args) -> None:
         print(f"Uploaded: https://youtu.be/{video_id}")
         track_uploaded_video(uploaded, video, video_id, playlist_id, playlist_name)
         complete_playlist(yt, uploaded, video["id"])
-        print(f"✓ {playlist_name}\n")
+        print(f"✓ {playlist_name}")
+        notify_uploaded_video(uploaded, video["id"], recording_start,
+                              title_for_recording(video, participants, recording_start)[:100])
+        print()
 
     print(f"Routine complete. {len(new_videos)} video(s) uploaded. Saved to {UPLOADED_LOG.name}")
 

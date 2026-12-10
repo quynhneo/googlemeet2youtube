@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import tempfile
 from pathlib import Path
 
@@ -20,12 +21,23 @@ SCOPES = [
     "https://www.googleapis.com/auth/youtube.upload",
     "https://www.googleapis.com/auth/youtube",
     "https://www.googleapis.com/auth/meetings.space.readonly",
+    "https://www.googleapis.com/auth/calendar.readonly",
+    "https://www.googleapis.com/auth/gmail.send",
 ]
+
+
+def token_lacks_scopes() -> bool:
+    """True when the stored token records granted scopes that omit a required one."""
+    try:
+        granted = json.loads(TOKEN.read_text(encoding="utf-8")).get("scopes")
+    except (OSError, ValueError, AttributeError):
+        return False
+    return isinstance(granted, list) and not set(SCOPES) <= set(granted)
 
 
 def get_credentials(interactive: bool = True) -> Credentials:
     creds = None
-    if TOKEN.exists():
+    if TOKEN.exists() and not token_lacks_scopes():
         creds = Credentials.from_authorized_user_file(str(TOKEN), SCOPES)
     if creds and creds.expired and creds.refresh_token:
         try:
@@ -66,3 +78,11 @@ def youtube_service(interactive: bool = True):
 
 def meet_service(interactive: bool = True):
     return build("meet", "v2", credentials=get_credentials(interactive=interactive))
+
+
+def calendar_service(interactive: bool = True):
+    return build("calendar", "v3", credentials=get_credentials(interactive=interactive))
+
+
+def gmail_service(interactive: bool = True):
+    return build("gmail", "v1", credentials=get_credentials(interactive=interactive))

@@ -251,6 +251,121 @@ class UploadWorkflowTest(ConfiguredTest):
         self.assertEqual(title, "2024 11 05 | Example Host A")
 
 
+class EmailNotificationTest(ConfiguredTest):
+    EVENT = {
+        "organizer": {"email": "Host@example.com"},
+        "start": {"dateTime": "2024-11-05T20:30:00-05:00"},
+        "conferenceData": {"conferenceId": "abc-defg-hij"},
+        "attendees": [
+            {"email": "host@example.com", "organizer": True, "self": True},
+            {"email": "Guest@example.com", "responseStatus": "accepted"},
+            {"email": "guest@example.com"},
+            {"email": "declined@example.com", "responseStatus": "declined"},
+            {"email": "room@resource.calendar.google.com", "resource": True},
+        ],
+    }
+
+    def settings(self, **options):
+        return patch.object(ytmanage, "SETTINGS", {"email_notifications": {
+            "enabled": True, "test_mode": True, "test_recipients": ["test@example.com"], **options}})
+
+    def test_attendees_include_declined_and_exclude_organizer_and_rooms(self):
+        self.assertEqual(ytmanage.event_attendee_emails(self.EVENT),
+                         ["declined@example.com", "guest@example.com"])
+
+    def test_event_search_uses_window_and_matches_meeting_code(self):
+        other = {**self.EVENT, "conferenceData": {"conferenceId": "other"}}
+        events = MagicMock()
+        events.list.return_value = PageRequest([{"items": [other, self.EVENT]}])
+        events.list_next.return_value = None
+        cal = MagicMock()
+        cal.events.return_value = events
+        found = ytmanage.find_calendar_event(cal, "abc-defg-hij", "2024-11-06T01:30:00Z", 6)
+        self.assertIs(found, self.EVENT)
+        kwargs = events.list.call_args.kwargs
+        self.assertEqual(kwargs["timeMin"], "2024-11-05T19:30:00+00:00")
+        self.assertEqual(kwargs["timeMax"], "2024-11-06T07:30:00+00:00")
+        self.assertIsNone(ytmanage.find_calendar_event(cal, "missing", "2024-11-06T01:30:00Z", 6))
+
+    def notify(self, **options):
+        with self.settings(**options), \
+             patch.object(ytmanage, "get_meeting_code", return_value="abc-defg-hij"), \
+             patch.object(ytmanage, "find_calendar_event", return_value=self.EVENT), \
+             patch.object(ytmanage, "send_video_link_email") as send, redirect_stdout(io.StringIO()):
+            result = ytmanage.notify_attendees(MagicMock(), MagicMock(), MagicMock(), "f", "2024-11-06T01:30:00Z",
+                                               "Title", "vid")
+        return result, send
+
+    def test_test_mode_sends_only_to_test_recipients(self):
+        result, send = self.notify()
+        self.assertEqual(result, "test")
+        recipients, title, url, note = send.call_args.args[1:]
+        self.assertEqual(recipients, ["test@example.com"])
+        self.assertEqual(url, "https://youtu.be/vid")
+        self.assertIn("guest@example.com", note)
+
+    def test_live_mode_sends_to_all_attendees(self):
+        result, send = self.notify(test_mode=False)
+        self.assertEqual(result, "live")
+        self.assertEqual(send.call_args.args[1], ["declined@example.com", "guest@example.com"])
+
+    def test_no_calendar_event_sends_nothing(self):
+        with self.settings(), patch.object(ytmanage, "get_meeting_code", return_value="abc"), \
+             patch.object(ytmanage, "find_calendar_event", return_value=None), \
+             patch.object(ytmanage, "send_video_link_email") as send, redirect_stderr(io.StringIO()):
+            self.assertIsNone(ytmanage.notify_attendees(MagicMock(), MagicMock(), MagicMock(), "f",
+                                                        "2024-11-06T01:30:00Z", "T", "v"))
+        send.assert_not_called()
+
+    def test_email_failure_is_recorded_and_notified_videos_are_not_resent(self):
+        uploaded = {"uploads": {"f": {"video_id": "vid"}}}
+        with tempfile.TemporaryDirectory() as directory, self.settings(), \
+             patch.object(ytmanage, "UPLOADED_LOG", Path(directory) / "uploaded.json"), \
+             patch.object(ytmanage, "gmail_service"), patch.object(ytmanage, "calendar_service"), \
+             patch.object(ytmanage, "meet_service"), redirect_stderr(io.StringIO()):
+            with patch.object(ytmanage, "notify_attendees", side_effect=RuntimeError("boom")):
+                ytmanage.notify_uploaded_video(uploaded, "f", None, "T")
+            self.assertIs(uploaded["uploads"]["f"]["notified"], False)
+            with patch.object(ytmanage, "notify_attendees", return_value="test") as notify:
+                ytmanage.notify_uploaded_video(uploaded, "f", None, "T")
+                ytmanage.notify_uploaded_video(uploaded, "f", None, "T")
+            notify.assert_called_once()
+            self.assertEqual(uploaded["uploads"]["f"]["notified"], "test")
+
+    def test_disabled_notifications_do_nothing(self):
+        uploaded = {"uploads": {"f": {"video_id": "vid"}}}
+        with self.settings(enabled=False), patch.object(ytmanage, "notify_attendees") as notify:
+            ytmanage.notify_uploaded_video(uploaded, "f", None, "T")
+        notify.assert_not_called()
+        self.assertNotIn("notified", uploaded["uploads"]["f"])
+
+    def test_email_message_hides_recipients_with_bcc_and_encodes_unicode(self):
+        gmail = MagicMock()
+        ytmanage.send_video_link_email(gmail, ["a@example.com", "b@example.com"], "Title ✓", "https://youtu.be/x")
+        raw = gmail.users().messages().send.call_args.kwargs["body"]["raw"]
+        import base64
+        from email import message_from_bytes, policy
+        message = message_from_bytes(base64.urlsafe_b64decode(raw), policy=policy.default)
+        self.assertEqual(message["Bcc"], "a@example.com, b@example.com")
+        self.assertIsNone(message["To"])
+        self.assertIn("https://youtu.be/x", message.get_content())
+
+    def test_settings_validate_email_notifications(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory) / "config.json"
+            base = {"timezone": "UTC", "archive_folder": "records", "routing_rules": [],
+                    "excluded_participants": []}
+            with patch.object(settings, "CONFIG_FILE", config):
+                for bad in ({"enabled": "yes"}, {"event_window_hours": 0}, {"test_recipients": ["nope"]},
+                            {"enabled": True}):
+                    config.write_text(json.dumps({**base, "email_notifications": bad}))
+                    with self.assertRaises(ValueError):
+                        settings.load_settings()
+                good = {"enabled": True, "test_recipients": ["a@example.com"], "event_window_hours": 6}
+                config.write_text(json.dumps({**base, "email_notifications": good}))
+                self.assertEqual(settings.load_settings()["email_notifications"], good)
+
+
 class MeetArchiveTest(ConfiguredTest):
     def test_analysis_uses_configured_minimum_attendees(self):
         meetings = {("2024-01-02", "10:00", "record/one"): {"Alex", "Sam"}}
@@ -432,6 +547,17 @@ class AuthenticationTest(unittest.TestCase):
                 self.assertIs(auth.get_credentials(interactive=True), renewed)
                 flow.run_local_server.assert_called_once()
                 self.assertEqual(stat.S_IMODE(token.stat().st_mode), 0o600)
+
+    def test_token_missing_a_required_scope_forces_reauthorization(self):
+        with tempfile.TemporaryDirectory() as directory:
+            token = Path(directory) / "token.json"
+            token.write_text(json.dumps({"scopes": auth.SCOPES[:-1]}))
+            with patch.object(auth, "TOKEN", token):
+                self.assertTrue(auth.token_lacks_scopes())
+                with self.assertRaisesRegex(SystemExit, "Authentication required"):
+                    auth.get_credentials(interactive=False)
+                token.write_text(json.dumps({"scopes": auth.SCOPES}))
+                self.assertFalse(auth.token_lacks_scopes())
 
     def test_settings_validate_required_routing(self):
         with tempfile.TemporaryDirectory() as directory:
