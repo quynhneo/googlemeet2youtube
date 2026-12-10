@@ -376,6 +376,14 @@ class EmailNotificationTest(ConfiguredTest):
 
 
 class MeetArchiveTest(ConfiguredTest):
+    def test_archive_folder_query_escapes_special_characters(self):
+        files = paginated_resource({None: [{"files": []}]})
+        drive = MagicMock()
+        drive.files.return_value = files
+        with patch.object(ytmanage, "ATTENDANCE_FOLDER_NAME", "Host's\\records"):
+            self.assertIsNone(ytmanage.attendance_folder(drive))
+        self.assertIn("name = 'Host\\'s\\\\records'", files.list.call_args.kwargs["q"])
+
     def test_analysis_uses_configured_minimum_attendees(self):
         meetings = {("2024-01-02", "10:00", "record/one"): {"Alex", "Sam"}}
         with patch.object(ytmanage, "MINIMUM_ATTENDEES", 2):

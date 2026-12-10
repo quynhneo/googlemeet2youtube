@@ -253,7 +253,8 @@ def to_local_time(ts: str) -> str:
 
 
 def attendance_folder(drive, create: bool = False) -> str | None:
-    query = (f"name = '{ATTENDANCE_FOLDER_NAME}' and "
+    folder_name = ATTENDANCE_FOLDER_NAME.replace("\\", "\\\\").replace("'", "\\'")
+    query = (f"name = '{folder_name}' and "
              "mimeType = 'application/vnd.google-apps.folder' and trashed = false")
     folders = list(api_items(
         drive.files(), "files", q=query, fields="nextPageToken,incompleteSearch,files(id)", pageSize=100,
