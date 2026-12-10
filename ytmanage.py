@@ -560,11 +560,31 @@ def event_attendee_emails(event: dict) -> list[str]:
     return sorted(emails)
 
 
-def send_video_link_email(gmail, recipients: list[str], title: str, url: str, note: str = "") -> None:
+DEFAULT_EMAIL_SUBJECT = "Meeting recording {year}/{month}/{day}"
+DEFAULT_EMAIL_BODY = "Please watch the recording of the meeting on {year}/{month}/{day}."
+
+
+def render_email_text(template: str, recording_start: str) -> str:
+    day = parse_api_time(recording_start).astimezone(DISPLAY_TIMEZONE)
+    return template.format(day=f"{day:%d}", month=f"{day:%m}", year=f"{day:%Y}")
+
+
+def email_subject(recording_start: str) -> str:
+    template = SETTINGS.get("email_notifications", {}).get("subject", DEFAULT_EMAIL_SUBJECT)
+    return render_email_text(template, recording_start)
+
+
+def email_intro(recording_start: str) -> str:
+    template = SETTINGS.get("email_notifications", {}).get("body", DEFAULT_EMAIL_BODY)
+    return render_email_text(template, recording_start)
+
+
+def send_video_link_email(gmail, recipients: list[str], recording_start: str, title: str, url: str,
+                          note: str = "") -> None:
     message = EmailMessage()
     message["Bcc"] = ", ".join(recipients)
-    message["Subject"] = f"Recording: {title}"
-    message.set_content(f"{note}{title}\n\n{url}\n")
+    message["Subject"] = email_subject(recording_start)
+    message.set_content(f"{note}{email_intro(recording_start)}\n\n{title}\n{url}\n")
     encoded = base64.urlsafe_b64encode(message.as_bytes()).decode()
     gmail.users().messages().send(userId="me", body={"raw": encoded}).execute()
 
@@ -588,10 +608,10 @@ def notify_attendees(gmail, cal, meet, file_id: str, recording_start: str | None
     if options.get("test_mode", True):
         note = (f"[TEST] In live mode this would be sent to {len(attendees)} attendee(s):\n"
                 + "\n".join(attendees) + "\n\n")
-        send_video_link_email(gmail, options["test_recipients"], title, url, note)
+        send_video_link_email(gmail, options["test_recipients"], recording_start, title, url, note)
         print(f"Test email sent to {', '.join(options['test_recipients'])}.")
         return "test"
-    send_video_link_email(gmail, attendees, title, url)
+    send_video_link_email(gmail, attendees, recording_start, title, url)
     print(f"Emailed {len(attendees)} attendee(s).")
     return "live"
 

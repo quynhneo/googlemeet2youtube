@@ -17,6 +17,8 @@
     "enabled": false,
     "test_mode": true,
     "test_recipients": ["you@example.com"],
-    "event_window_hours": 6
+    "event_window_hours": 6,
+    "subject": "Meeting recording {year}/{month}/{day}",
+    "body": "Please watch the recording of the meeting on {year}/{month}/{day}."
   }
 }

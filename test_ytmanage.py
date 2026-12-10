@@ -299,7 +299,8 @@ class EmailNotificationTest(ConfiguredTest):
     def test_test_mode_sends_only_to_test_recipients(self):
         result, send = self.notify()
         self.assertEqual(result, "test")
-        recipients, title, url, note = send.call_args.args[1:]
+        recipients, start, title, url, note = send.call_args.args[1:]
+        self.assertEqual(start, "2024-11-06T01:30:00Z")
         self.assertEqual(recipients, ["test@example.com"])
         self.assertEqual(url, "https://youtu.be/vid")
         self.assertIn("guest@example.com", note)
@@ -341,14 +342,22 @@ class EmailNotificationTest(ConfiguredTest):
 
     def test_email_message_hides_recipients_with_bcc_and_encodes_unicode(self):
         gmail = MagicMock()
-        ytmanage.send_video_link_email(gmail, ["a@example.com", "b@example.com"], "Title ✓", "https://youtu.be/x")
+        ytmanage.send_video_link_email(gmail, ["a@example.com", "b@example.com"], "2024-11-06T01:30:00Z",
+                                       "Title ✓", "https://youtu.be/x")
         raw = gmail.users().messages().send.call_args.kwargs["body"]["raw"]
         import base64
         from email import message_from_bytes, policy
         message = message_from_bytes(base64.urlsafe_b64decode(raw), policy=policy.default)
         self.assertEqual(message["Bcc"], "a@example.com, b@example.com")
         self.assertIsNone(message["To"])
+        self.assertEqual(message["Subject"], "Meeting recording 2024/11/05")
+        self.assertIn("Please watch the recording of the meeting on 2024/11/05.", message.get_content())
         self.assertIn("https://youtu.be/x", message.get_content())
+
+    def test_subject_and_body_templates_come_from_settings(self):
+        with self.settings(subject="Day {day}-{month}-{year} ✓", body="Hello {day}/{month}/{year}"):
+            self.assertEqual(ytmanage.email_subject("2024-11-06T01:30:00Z"), "Day 05-11-2024 ✓")
+            self.assertEqual(ytmanage.email_intro("2024-11-06T01:30:00Z"), "Hello 05/11/2024")
 
     def test_settings_validate_email_notifications(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -356,7 +365,7 @@ class EmailNotificationTest(ConfiguredTest):
             base = {"timezone": "UTC", "archive_folder": "records", "routing_rules": [],
                     "excluded_participants": []}
             with patch.object(settings, "CONFIG_FILE", config):
-                for bad in ({"enabled": "yes"}, {"event_window_hours": 0}, {"test_recipients": ["nope"]},
+                for bad in ({"subject": "{unknown}"}, {"body": 5}, {"enabled": "yes"}, {"event_window_hours": 0}, {"test_recipients": ["nope"]},
                             {"enabled": True}):
                     config.write_text(json.dumps({**base, "email_notifications": bad}))
                     with self.assertRaises(ValueError):

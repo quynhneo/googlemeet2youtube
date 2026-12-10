@@ -43,6 +43,16 @@ def load_settings():
         not isinstance(address, str) or "@" not in address for address in recipients
     ):
         raise ValueError("email_notifications.test_recipients must be a list of email addresses.")
+    for key in ("subject", "body"):
+        template = notifications.get(key, "")
+        if not isinstance(template, str):
+            raise ValueError(f"email_notifications.{key} must be a string.")
+        try:
+            template.format(day="01", month="01", year="2000")
+        except (KeyError, IndexError, ValueError) as exc:
+            raise ValueError(
+                f"email_notifications.{key} may only use the {{day}}, {{month}} and {{year}} placeholders."
+            ) from exc
     window = notifications.get("event_window_hours", 6)
     if not isinstance(window, int) or isinstance(window, bool) or not 1 <= window <= 24:
         raise ValueError("email_notifications.event_window_hours must be an integer from 1 to 24.")

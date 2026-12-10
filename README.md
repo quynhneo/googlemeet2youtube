@@ -128,7 +128,13 @@ organizer and rooms are excluded. Recipients are sent as Bcc. Add to the private
 }
 ```
 
-While `test_mode` is true (the default), only `test_recipients` receive the
+The optional `subject` and `body` settings are templates that may use the
+`{day}`, `{month}` and `{year}` placeholders (default subject: `Meeting recording
+{year}/{month}/{day}`). The email body is the `body` text, then the recording
+title and link.
+
+The date is the meeting date in the configured timezone. While `test_mode` is
+true (the default), only `test_recipients` receive the
 email, with a `[TEST]` note listing who would have received it. Set it to
 `false` to email the real attendees. Each video is emailed once; a failed send
 never fails the upload and is retried on the next routine run. Enable the
