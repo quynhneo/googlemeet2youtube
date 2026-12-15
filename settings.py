@@ -26,6 +26,12 @@ def load_settings():
         ) for rule in rules
     ):
         raise ValueError("routing_rules must be a list of attendee, playlist_name, and playlist_id objects.")
+    for rule in rules:
+        rule_excluded = rule.get("exclude_emails", [])
+        if not isinstance(rule_excluded, list) or any(
+            not isinstance(address, str) or "@" not in address for address in rule_excluded
+        ):
+            raise ValueError("routing_rules exclude_emails must be a list of email addresses.")
     excluded = settings.get("excluded_participants")
     if not isinstance(excluded, list) or any(not isinstance(name, str) for name in excluded):
         raise ValueError("excluded_participants must be a list of names.")
@@ -38,11 +44,13 @@ def load_settings():
     for key in ("enabled", "test_mode"):
         if not isinstance(notifications.get(key, False), bool):
             raise ValueError(f"email_notifications.{key} must be true or false.")
+    for key in ("test_recipients", "excluded_recipients"):
+        addresses = notifications.get(key, [])
+        if not isinstance(addresses, list) or any(
+            not isinstance(address, str) or "@" not in address for address in addresses
+        ):
+            raise ValueError(f"email_notifications.{key} must be a list of email addresses.")
     recipients = notifications.get("test_recipients", [])
-    if not isinstance(recipients, list) or any(
-        not isinstance(address, str) or "@" not in address for address in recipients
-    ):
-        raise ValueError("email_notifications.test_recipients must be a list of email addresses.")
     for key in ("subject", "body"):
         template = notifications.get(key, "")
         if not isinstance(template, str):
@@ -53,6 +61,13 @@ def load_settings():
             raise ValueError(
                 f"email_notifications.{key} may only use the {{day}}, {{month}} and {{year}} placeholders."
             ) from exc
+    part_label = notifications.get("part_label", "")
+    if not isinstance(part_label, str):
+        raise ValueError("email_notifications.part_label must be a string.")
+    try:
+        part_label.format(part=1)
+    except (KeyError, IndexError, ValueError) as exc:
+        raise ValueError("email_notifications.part_label may only use the {part} placeholder.") from exc
     window = notifications.get("event_window_hours", 6)
     if not isinstance(window, int) or isinstance(window, bool) or not 1 <= window <= 24:
         raise ValueError("email_notifications.event_window_hours must be an integer from 1 to 24.")

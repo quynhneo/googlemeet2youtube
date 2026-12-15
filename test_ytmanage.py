@@ -253,6 +253,7 @@ class UploadWorkflowTest(ConfiguredTest):
 
 class EmailNotificationTest(ConfiguredTest):
     EVENT = {
+        "id": "event-1",
         "organizer": {"email": "Host@example.com"},
         "start": {"dateTime": "2024-11-05T20:30:00-05:00"},
         "conferenceData": {"conferenceId": "abc-defg-hij"},
@@ -269,9 +270,11 @@ class EmailNotificationTest(ConfiguredTest):
         return patch.object(ytmanage, "SETTINGS", {"email_notifications": {
             "enabled": True, "test_mode": True, "test_recipients": ["test@example.com"], **options}})
 
-    def test_attendees_include_declined_and_exclude_organizer_and_rooms(self):
+    def test_attendees_include_declined_and_exclude_organizer_rooms_and_configured_exclusions(self):
         self.assertEqual(ytmanage.event_attendee_emails(self.EVENT),
                          ["declined@example.com", "guest@example.com"])
+        self.assertEqual(ytmanage.event_attendee_emails(self.EVENT, {"GUEST@example.com"}),
+                         ["declined@example.com"])
 
     def test_event_search_uses_window_and_matches_meeting_code(self):
         other = {**self.EVENT, "conferenceData": {"conferenceId": "other"}}
@@ -287,58 +290,69 @@ class EmailNotificationTest(ConfiguredTest):
         self.assertEqual(kwargs["timeMax"], "2024-11-06T07:30:00+00:00")
         self.assertIsNone(ytmanage.find_calendar_event(cal, "missing", "2024-11-06T01:30:00Z", 6))
 
-    def notify(self, **options):
-        with self.settings(**options), \
+    def notify(self, uploaded=None, event=EVENT, **options):
+        if uploaded is None:
+            uploaded = {"uploads": {"f": {
+                "video_id": "vid", "title": "Title", "recording_start": "2024-11-06T01:30:00Z",
+                "notified": False,
+            }}}
+        with tempfile.TemporaryDirectory() as directory, self.settings(**options), \
+             patch.object(ytmanage, "UPLOADED_LOG", Path(directory) / "uploaded.json"), \
+             patch.object(ytmanage, "gmail_service"), patch.object(ytmanage, "calendar_service"), \
+             patch.object(ytmanage, "meet_service"), \
              patch.object(ytmanage, "get_meeting_code", return_value="abc-defg-hij"), \
-             patch.object(ytmanage, "find_calendar_event", return_value=self.EVENT), \
-             patch.object(ytmanage, "send_video_link_email") as send, redirect_stdout(io.StringIO()):
-            result = ytmanage.notify_attendees(MagicMock(), MagicMock(), MagicMock(), "f", "2024-11-06T01:30:00Z",
-                                               "Title", "vid")
-        return result, send
+             patch.object(ytmanage, "find_calendar_event", return_value=event), \
+             patch.object(ytmanage, "send_video_link_email") as send, \
+             redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            ytmanage.notify_pending_uploads(uploaded)
+        return uploaded, send
 
     def test_test_mode_sends_only_to_test_recipients(self):
-        result, send = self.notify()
-        self.assertEqual(result, "test")
-        recipients, start, title, url, note = send.call_args.args[1:]
+        uploaded, send = self.notify()
+        self.assertEqual(uploaded["uploads"]["f"]["notified"], "test")
+        recipients, start, videos = send.call_args.args[1:4]
+        note = send.call_args.kwargs["note"]
         self.assertEqual(start, "2024-11-06T01:30:00Z")
         self.assertEqual(recipients, ["test@example.com"])
-        self.assertEqual(url, "https://youtu.be/vid")
+        self.assertEqual(videos, [("Title", "https://youtu.be/vid")])
         self.assertIn("guest@example.com", note)
 
     def test_live_mode_sends_to_all_attendees(self):
-        result, send = self.notify(test_mode=False)
-        self.assertEqual(result, "live")
+        uploaded, send = self.notify(test_mode=False)
+        self.assertEqual(uploaded["uploads"]["f"]["notified"], "live")
         self.assertEqual(send.call_args.args[1], ["declined@example.com", "guest@example.com"])
 
     def test_no_calendar_event_sends_nothing(self):
-        with self.settings(), patch.object(ytmanage, "get_meeting_code", return_value="abc"), \
-             patch.object(ytmanage, "find_calendar_event", return_value=None), \
-             patch.object(ytmanage, "send_video_link_email") as send, redirect_stderr(io.StringIO()):
-            self.assertIsNone(ytmanage.notify_attendees(MagicMock(), MagicMock(), MagicMock(), "f",
-                                                        "2024-11-06T01:30:00Z", "T", "v"))
+        uploaded, send = self.notify(event=None)
         send.assert_not_called()
+        self.assertEqual(uploaded["uploads"]["f"]["notified"], "skipped")
 
     def test_email_failure_is_recorded_and_notified_videos_are_not_resent(self):
-        uploaded = {"uploads": {"f": {"video_id": "vid"}}}
+        uploaded = {"uploads": {"f": {
+            "video_id": "vid", "title": "T", "recording_start": "2024-11-06T01:30:00Z", "notified": False,
+        }}}
         with tempfile.TemporaryDirectory() as directory, self.settings(), \
              patch.object(ytmanage, "UPLOADED_LOG", Path(directory) / "uploaded.json"), \
              patch.object(ytmanage, "gmail_service"), patch.object(ytmanage, "calendar_service"), \
-             patch.object(ytmanage, "meet_service"), redirect_stderr(io.StringIO()):
-            with patch.object(ytmanage, "notify_attendees", side_effect=RuntimeError("boom")):
-                ytmanage.notify_uploaded_video(uploaded, "f", None, "T")
+             patch.object(ytmanage, "meet_service"), \
+             patch.object(ytmanage, "get_meeting_code", return_value="abc-defg-hij"), \
+             patch.object(ytmanage, "find_calendar_event", return_value=self.EVENT), \
+             redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            with patch.object(ytmanage, "send_video_link_email", side_effect=RuntimeError("boom")):
+                ytmanage.notify_pending_uploads(uploaded)
             self.assertIs(uploaded["uploads"]["f"]["notified"], False)
-            with patch.object(ytmanage, "notify_attendees", return_value="test") as notify:
-                ytmanage.notify_uploaded_video(uploaded, "f", None, "T")
-                ytmanage.notify_uploaded_video(uploaded, "f", None, "T")
-            notify.assert_called_once()
+            with patch.object(ytmanage, "send_video_link_email") as send:
+                ytmanage.notify_pending_uploads(uploaded)
+                ytmanage.notify_pending_uploads(uploaded)
+            send.assert_called_once()
             self.assertEqual(uploaded["uploads"]["f"]["notified"], "test")
 
     def test_disabled_notifications_do_nothing(self):
-        uploaded = {"uploads": {"f": {"video_id": "vid"}}}
-        with self.settings(enabled=False), patch.object(ytmanage, "notify_attendees") as notify:
-            ytmanage.notify_uploaded_video(uploaded, "f", None, "T")
-        notify.assert_not_called()
-        self.assertNotIn("notified", uploaded["uploads"]["f"])
+        uploaded = {"uploads": {"f": {"video_id": "vid", "notified": False}}}
+        with self.settings(enabled=False), patch.object(ytmanage, "send_video_link_email") as send:
+            ytmanage.notify_pending_uploads(uploaded)
+        send.assert_not_called()
+        self.assertIs(uploaded["uploads"]["f"]["notified"], False)
 
     def test_email_message_hides_recipients_with_bcc_and_encodes_unicode(self):
         gmail = MagicMock()
@@ -350,14 +364,162 @@ class EmailNotificationTest(ConfiguredTest):
         message = message_from_bytes(base64.urlsafe_b64decode(raw), policy=policy.default)
         self.assertEqual(message["Bcc"], "a@example.com, b@example.com")
         self.assertIsNone(message["To"])
+        self.assertIsNone(message["Cc"])
         self.assertEqual(message["Subject"], "Meeting recording 2024/11/05")
         self.assertIn("Please watch the recording of the meeting on 2024/11/05.", message.get_content())
         self.assertIn("https://youtu.be/x", message.get_content())
 
+    def test_multiple_recordings_from_same_meeting_send_one_combined_bcc_email(self):
+        event = {
+            **self.EVENT,
+            "attendees": [
+                {"email": "host@example.com", "organizer": True, "self": True},
+                {"email": "host-a@example.com"},
+                {"email": "host-b@example.com"},
+                {"email": "global-excluded@example.com"},
+                {"email": "guest@example.com"},
+            ],
+        }
+        rules = [
+            {"attendee": "Example Host A", "playlist_name": "Playlist A", "playlist_id": "id-a",
+             "exclude_emails": ["host-b@example.com"]},
+            {"attendee": "Example Host B", "playlist_name": "Playlist B", "playlist_id": "id-b",
+             "exclude_emails": ["HOST-A@example.com"]},
+        ]
+        uploaded = {"uploads": {
+            "legacy": {"video_id": "old-vid", "title": "Old Meeting"},
+            "part2": {
+                "video_id": "vid-2", "title": "2024 11 05 | Example Host B",
+                "recording_start": "2024-11-06T02:15:00Z", "created_time": "2024-11-06T03:25:00Z",
+                "playlist": "Playlist B", "routing_attendee": "Example Host B", "notified": False,
+            },
+            "part1": {
+                "video_id": "vid-1", "title": "2024 11 05 | Example Host B",
+                "recording_start": "2024-11-06T01:17:00Z", "created_time": "2024-11-06T03:07:00Z",
+                "playlist": "Playlist B", "routing_attendee": "Example Host B", "notified": False,
+            },
+        }}
+        gmail = MagicMock()
+        with tempfile.TemporaryDirectory() as directory, \
+             patch.object(ytmanage, "ROUTING_RULES", rules), \
+             self.settings(test_mode=False, excluded_recipients=["Global-Excluded@example.com"],
+                           part_label="Phần {part}"), \
+             patch.object(ytmanage, "UPLOADED_LOG", Path(directory) / "uploaded.json"), \
+             patch.object(ytmanage, "gmail_service", return_value=gmail), \
+             patch.object(ytmanage, "calendar_service"), patch.object(ytmanage, "meet_service"), \
+             patch.object(ytmanage, "get_meeting_code", return_value="abc-defg-hij"), \
+             patch.object(ytmanage, "find_calendar_event", return_value=event), \
+             redirect_stdout(io.StringIO()):
+            ytmanage.notify_pending_uploads(uploaded)
+        gmail.users.return_value.messages.return_value.send.assert_called_once()
+        raw = gmail.users.return_value.messages.return_value.send.call_args.kwargs["body"]["raw"]
+        import base64
+        from email import message_from_bytes, policy
+        message = message_from_bytes(base64.urlsafe_b64decode(raw), policy=policy.default)
+        self.assertEqual(message["Bcc"], "guest@example.com, host-b@example.com")
+        self.assertIsNone(message["To"])
+        self.assertIsNone(message["Cc"])
+        body = message.get_content()
+        self.assertIn("Phần 1 — 2024 11 05 | Example Host B\nhttps://youtu.be/vid-1\n\n"
+                      "Phần 2 — 2024 11 05 | Example Host B\nhttps://youtu.be/vid-2", body)
+        self.assertEqual(uploaded["uploads"]["part1"]["notified"], "live")
+        self.assertEqual(uploaded["uploads"]["part2"]["notified"], "live")
+        self.assertNotIn("notified", uploaded["uploads"]["legacy"])
+
+    def test_per_rule_and_global_recipient_exclusions_by_playlist(self):
+        rules = [
+            {"attendee": "Example Host A", "playlist_name": "Playlist A", "playlist_id": "id-a",
+             "exclude_emails": ["host-b@example.com"]},
+            {"attendee": "Example Host B", "playlist_name": "Playlist B", "playlist_id": "id-b",
+             "exclude_emails": ["host-a@example.com"]},
+        ]
+        event_a = {
+            "id": "evt-a", "organizer": {"email": "org@example.com"},
+            "attendees": [{"email": "host-a@example.com"}, {"email": "host-b@example.com"},
+                          {"email": "always-skip@example.com"}, {"email": "member@example.com"}],
+        }
+        event_b = {**event_a, "id": "evt-b"}
+        event_u = {**event_a, "id": "evt-u"}
+        uploaded = {"uploads": {
+            "fa": {"video_id": "va", "title": "A", "recording_start": "2024-11-05T01:00:00Z",
+                   "routing_attendee": "Example Host A", "playlist": "Playlist A", "notified": False},
+            "fb": {"video_id": "vb", "title": "B", "recording_start": "2024-11-06T01:00:00Z",
+                   "routing_attendee": "Example Host B", "playlist": "Playlist B", "notified": False},
+            "fu": {"video_id": "vu", "title": "U", "recording_start": "2024-11-07T01:00:00Z",
+                   "playlist": "unsorted", "notified": False},
+        }}
+        events_by_start = {
+            "2024-11-05T01:00:00Z": event_a,
+            "2024-11-06T01:00:00Z": event_b,
+            "2024-11-07T01:00:00Z": event_u,
+        }
+        with tempfile.TemporaryDirectory() as directory, \
+             patch.object(ytmanage, "ROUTING_RULES", rules), \
+             self.settings(test_mode=False, excluded_recipients=["always-skip@example.com"]), \
+             patch.object(ytmanage, "UPLOADED_LOG", Path(directory) / "uploaded.json"), \
+             patch.object(ytmanage, "gmail_service"), patch.object(ytmanage, "calendar_service"), \
+             patch.object(ytmanage, "meet_service"), \
+             patch.object(ytmanage, "get_meeting_code", return_value="abc-defg-hij"), \
+             patch.object(ytmanage, "find_calendar_event",
+                          side_effect=lambda _cal, _code, start, _win: events_by_start[start]), \
+             patch.object(ytmanage, "send_video_link_email") as send, \
+             redirect_stdout(io.StringIO()):
+            ytmanage.notify_pending_uploads(uploaded)
+        self.assertEqual(send.call_count, 3)
+        recipients_by_start = {call.args[2]: call.args[1] for call in send.call_args_list}
+        self.assertEqual(recipients_by_start["2024-11-05T01:00:00Z"],
+                         ["host-a@example.com", "member@example.com"])
+        self.assertEqual(recipients_by_start["2024-11-06T01:00:00Z"],
+                         ["host-b@example.com", "member@example.com"])
+        self.assertEqual(recipients_by_start["2024-11-07T01:00:00Z"],
+                         ["host-a@example.com", "host-b@example.com", "member@example.com"])
+
+    def test_routine_upload_waits_for_whole_batch_before_sending_combined_email(self):
+        first = video("first", "2024-11-06T03:07:00Z")
+        second = video("second", "2024-11-06T03:25:00Z")
+        args = SimpleNamespace(privacy="unlisted")
+        with tempfile.TemporaryDirectory() as directory, \
+             self.settings(test_mode=False), \
+             patch.object(ytmanage, "UPLOADED_LOG", Path(directory) / "uploaded.json"), \
+             patch.object(ytmanage, "drive_service"), patch.object(ytmanage, "meet_service"), \
+             patch.object(ytmanage, "youtube_service"), patch.object(ytmanage, "gmail_service"), \
+             patch.object(ytmanage, "calendar_service"), \
+             patch.object(ytmanage, "recording_files", return_value=[first, second]), \
+             patch.object(ytmanage, "get_recording_context",
+                          side_effect=[({"Example Host A"}, "2024-11-06T01:17:00Z"),
+                                       ({"Example Host A"}, "2024-11-06T02:10:00Z"),
+                                       ({"Example Host A"}, "2024-11-06T02:10:00Z")]), \
+             patch.object(ytmanage, "choose_playlist", return_value=("id-a", "Playlist A")), \
+             patch.object(ytmanage, "get_file_stream_from_drive",
+                          side_effect=lambda *_: (io.BytesIO(b"x"), {"mimeType": "video/mp4"})), \
+             patch.object(ytmanage, "upload_to_youtube_from_stream",
+                          side_effect=["yt-1", OSError("interrupted"), "yt-2"]), \
+             patch.object(ytmanage, "add_to_playlist"), \
+             patch.object(ytmanage, "get_meeting_code", return_value="abc-defg-hij"), \
+             patch.object(ytmanage, "find_calendar_event", return_value=self.EVENT), \
+             patch.object(ytmanage, "send_video_link_email") as send, \
+             redirect_stdout(io.StringIO()):
+            ytmanage.save_uploaded({"uploads": {}})
+            with self.assertRaisesRegex(OSError, "interrupted"):
+                ytmanage.routine_upload(args)
+            send.assert_not_called()
+            self.assertIs(ytmanage.load_uploaded()["uploads"]["first"]["notified"], False)
+            ytmanage.routine_upload(args)
+            send.assert_called_once()
+            self.assertEqual(send.call_args.args[3], [
+                ("2024 11 05 | Example Host A", "https://youtu.be/yt-1"),
+                ("2024 11 05 | Example Host A", "https://youtu.be/yt-2"),
+            ])
+            saved = ytmanage.load_uploaded()["uploads"]
+            self.assertEqual(saved["first"]["notified"], "live")
+            self.assertEqual(saved["second"]["notified"], "live")
+
     def test_subject_and_body_templates_come_from_settings(self):
-        with self.settings(subject="Day {day}-{month}-{year} ✓", body="Hello {day}/{month}/{year}"):
+        with self.settings(subject="Day {day}-{month}-{year} ✓", body="Hello {day}/{month}/{year}",
+                           part_label="Phần {part}"):
             self.assertEqual(ytmanage.email_subject("2024-11-06T01:30:00Z"), "Day 05-11-2024 ✓")
             self.assertEqual(ytmanage.email_intro("2024-11-06T01:30:00Z"), "Hello 05/11/2024")
+            self.assertEqual(ytmanage.email_part_label(2), "Phần 2")
 
     def test_settings_validate_email_notifications(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -365,14 +527,27 @@ class EmailNotificationTest(ConfiguredTest):
             base = {"timezone": "UTC", "archive_folder": "records", "routing_rules": [],
                     "excluded_participants": []}
             with patch.object(settings, "CONFIG_FILE", config):
-                for bad in ({"subject": "{unknown}"}, {"body": 5}, {"enabled": "yes"}, {"event_window_hours": 0}, {"test_recipients": ["nope"]},
+                for bad in ({"subject": "{unknown}"}, {"body": 5}, {"part_label": "{unknown}"},
+                            {"part_label": 5}, {"enabled": "yes"}, {"event_window_hours": 0},
+                            {"test_recipients": ["nope"]}, {"excluded_recipients": ["nope"]},
                             {"enabled": True}):
                     config.write_text(json.dumps({**base, "email_notifications": bad}))
                     with self.assertRaises(ValueError):
                         settings.load_settings()
-                good = {"enabled": True, "test_recipients": ["a@example.com"], "event_window_hours": 6}
-                config.write_text(json.dumps({**base, "email_notifications": good}))
-                self.assertEqual(settings.load_settings()["email_notifications"], good)
+                bad_rule = [{"attendee": "Host", "playlist_name": "Talks", "playlist_id": "id-1",
+                             "exclude_emails": ["invalid"]}]
+                config.write_text(json.dumps({**base, "routing_rules": bad_rule}))
+                with self.assertRaises(ValueError):
+                    settings.load_settings()
+                good_rule = [{"attendee": "Host", "playlist_name": "Talks", "playlist_id": "id-1",
+                              "exclude_emails": ["skip@example.com"]}]
+                good = {"enabled": True, "test_recipients": ["a@example.com"],
+                        "excluded_recipients": ["global@example.com"], "part_label": "Part {part}",
+                        "event_window_hours": 6}
+                config.write_text(json.dumps({**base, "routing_rules": good_rule, "email_notifications": good}))
+                loaded = settings.load_settings()
+                self.assertEqual(loaded["email_notifications"], good)
+                self.assertEqual(loaded["routing_rules"], good_rule)
 
 
 class MeetArchiveTest(ConfiguredTest):

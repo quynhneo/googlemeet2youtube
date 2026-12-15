@@ -239,9 +239,14 @@ def recording_query(watermark: str | None = None) -> str:
     return query
 
 
+def matching_routing_rule(participants: set[str]) -> dict | None:
+    return next((rule for rule in ROUTING_RULES if rule["attendee"] in participants), None)
+
+
 def title_for_recording(video: dict, participants: set[str], recording_start: str | None = None) -> str:
     meeting_date = parse_api_time(recording_start or video["createdTime"]).astimezone(DISPLAY_TIMEZONE).strftime("%Y %m %d")
-    key_name = next((rule["attendee"] for rule in ROUTING_RULES if rule["attendee"] in participants), "Meeting")
+    rule = matching_routing_rule(participants)
+    key_name = rule["attendee"] if rule else "Meeting"
     return f"{meeting_date} | {key_name}"
 
 
@@ -547,14 +552,40 @@ def find_calendar_event(cal, meeting_code: str, start: str, window_hours: int) -
     return min(matches, key=distance, default=None)
 
 
-def event_attendee_emails(event: dict) -> list[str]:
-    """Attendee emails including declined guests, excluding the organizer and rooms."""
+def rule_for_upload_entry(entry: dict) -> dict | None:
+    attendee = entry.get("routing_attendee")
+    if attendee:
+        return next((rule for rule in ROUTING_RULES if rule["attendee"] == attendee), None)
+    playlist = entry.get("playlist")
+    if playlist and playlist != "unsorted":
+        return next((rule for rule in ROUTING_RULES if rule["playlist_name"] == playlist), None)
+    return None
+
+
+def highest_priority_rule(rules: list[dict | None]) -> dict | None:
+    matched = [rule for rule in rules if rule is not None]
+    if not matched:
+        return None
+    return next((rule for rule in ROUTING_RULES if rule in matched), matched[0])
+
+
+def excluded_notification_emails(rule: dict | None = None) -> set[str]:
+    options = SETTINGS.get("email_notifications", {})
+    addresses = list(options.get("excluded_recipients", []))
+    if rule is not None:
+        addresses.extend(rule.get("exclude_emails", []))
+    return {address.strip().lower() for address in addresses if address.strip()}
+
+
+def event_attendee_emails(event: dict, excluded: set[str] | frozenset[str] = frozenset()) -> list[str]:
+    """Attendee emails including declined guests, excluding the organizer, rooms, and excluded addresses."""
     organizer = (event.get("organizer") or {}).get("email", "").lower()
+    blocked = {address.strip().lower() for address in excluded}
     emails = {}
     for attendee in event.get("attendees", []):
         email = attendee.get("email", "").strip().lower()
         if not email or attendee.get("resource") or attendee.get("organizer") \
-                or attendee.get("self") or email == organizer:
+                or attendee.get("self") or email == organizer or email in blocked:
             continue
         emails[email] = None
     return sorted(emails)
@@ -562,6 +593,7 @@ def event_attendee_emails(event: dict) -> list[str]:
 
 DEFAULT_EMAIL_SUBJECT = "Meeting recording {year}/{month}/{day}"
 DEFAULT_EMAIL_BODY = "Please watch the recording of the meeting on {year}/{month}/{day}."
+DEFAULT_EMAIL_PART_LABEL = "Part {part}"
 
 
 def render_email_text(template: str, recording_start: str) -> str:
@@ -579,80 +611,127 @@ def email_intro(recording_start: str) -> str:
     return render_email_text(template, recording_start)
 
 
-def send_video_link_email(gmail, recipients: list[str], recording_start: str, title: str, url: str,
+def email_part_label(part: int) -> str:
+    template = SETTINGS.get("email_notifications", {}).get("part_label", DEFAULT_EMAIL_PART_LABEL)
+    return template.format(part=part)
+
+
+def format_email_videos(videos: list[tuple[str, str]]) -> str:
+    if len(videos) == 1:
+        title, url = videos[0]
+        return f"{title}\n{url}"
+    blocks = []
+    for index, (title, url) in enumerate(videos, start=1):
+        label = email_part_label(index)
+        heading = f"{label} — {title}" if label else title
+        blocks.append(f"{heading}\n{url}")
+    return "\n\n".join(blocks)
+
+
+def send_video_link_email(gmail, recipients: list[str], recording_start: str,
+                          videos: list[tuple[str, str]] | str, url: str | None = None,
                           note: str = "") -> None:
+    items = [(videos, url)] if isinstance(videos, str) else list(videos)
     message = EmailMessage()
     message["Bcc"] = ", ".join(recipients)
     message["Subject"] = email_subject(recording_start)
-    message.set_content(f"{note}{email_intro(recording_start)}\n\n{title}\n{url}\n")
+    message.set_content(f"{note}{email_intro(recording_start)}\n\n{format_email_videos(items)}\n")
     encoded = base64.urlsafe_b64encode(message.as_bytes()).decode()
     gmail.users().messages().send(userId="me", body={"raw": encoded}).execute()
 
 
-def notify_attendees(gmail, cal, meet, file_id: str, recording_start: str | None,
-                     title: str, video_id: str) -> str | None:
-    """Email the video link. Returns 'live', 'test', or None when there is nobody to notify."""
+def calendar_event_key(event: dict, meeting_code: str) -> tuple:
+    if event.get("id"):
+        return ("id", event["id"])
+    start = (event.get("start") or {}).get("dateTime") or (event.get("start") or {}).get("date") or ""
+    return ("code_start", meeting_code, start)
+
+
+def send_meeting_notification(gmail, event: dict,
+                              items: list[tuple[str, dict, str, dict | None]]) -> str | None:
+    """Email one combined message for all recordings matched to the same calendar event."""
     options = SETTINGS.get("email_notifications", {})
-    meeting_code = get_meeting_code(meet, file_id)
-    if not meeting_code or not recording_start:
-        print("No Meet code or start time for this recording; no email sent.", file=sys.stderr)
-        return None
-    event = find_calendar_event(cal, meeting_code, recording_start, options.get("event_window_hours", 6))
-    if event is None:
-        print(f"No calendar event matched meeting {meeting_code}; no email sent.", file=sys.stderr)
-        return None
-    attendees = event_attendee_emails(event)
+    epoch = datetime.min.replace(tzinfo=timezone.utc)
+    ordered = sorted(
+        items,
+        key=lambda item: (
+            parse_api_time(item[2]),
+            parse_api_time(item[1]["created_time"]) if item[1].get("created_time") else epoch,
+            item[0],
+        ),
+    )
+    rule = highest_priority_rule([item[3] for item in ordered])
+    attendees = event_attendee_emails(event, excluded_notification_emails(rule))
     if not attendees:
         return None
-    url = f"https://youtu.be/{video_id}"
+    earliest_start = ordered[0][2]
+    videos = [(entry.get("title") or entry.get("name", file_id), f"https://youtu.be/{entry['video_id']}")
+              for file_id, entry, *_ in ordered]
     if options.get("test_mode", True):
         note = (f"[TEST] In live mode this would be sent to {len(attendees)} attendee(s):\n"
                 + "\n".join(attendees) + "\n\n")
-        send_video_link_email(gmail, options["test_recipients"], recording_start, title, url, note)
+        send_video_link_email(gmail, options["test_recipients"], earliest_start, videos, note=note)
         print(f"Test email sent to {', '.join(options['test_recipients'])}.")
         return "test"
-    send_video_link_email(gmail, attendees, recording_start, title, url)
+    send_video_link_email(gmail, attendees, earliest_start, videos)
     print(f"Emailed {len(attendees)} attendee(s).")
     return "live"
 
 
-def notify_uploaded_video(uploaded: dict, file_id: str, recording_start: str | None, title: str) -> None:
-    """Send the link once per video; failures are recorded and never fail the upload."""
-    if not SETTINGS.get("email_notifications", {}).get("enabled"):
+def notify_pending_uploads(uploaded: dict) -> None:
+    """Send combined per-meeting emails for all pending uploads; failures never fail the upload."""
+    options = SETTINGS.get("email_notifications", {})
+    if not options.get("enabled"):
         return
-    entry = uploaded["uploads"][file_id]
-    if entry.get("notified"):
+    pending = [(file_id, entry) for file_id, entry in list(uploaded["uploads"].items())
+               if entry.get("notified") is False and entry.get("video_id")]
+    if not pending:
         return
     try:
-        result = notify_attendees(gmail_service(interactive=False), calendar_service(interactive=False),
-                                  meet_service(interactive=False), file_id, recording_start, title,
-                                  entry["video_id"])
+        gmail = gmail_service(interactive=False)
+        cal = calendar_service(interactive=False)
+        meet = meet_service(interactive=False)
+        grouped: dict[tuple, tuple[dict, list[tuple[str, dict, str, dict | None]]]] = {}
+        for file_id, entry in pending:
+            start = entry.get("recording_start")
+            if not start:
+                found = find_recording_record(meet, file_id)
+                if found:
+                    start = found[1].get("startTime") or found[0].get("startTime")
+            meeting_code = get_meeting_code(meet, file_id)
+            if not meeting_code or not start:
+                print("No Meet code or start time for this recording; no email sent.", file=sys.stderr)
+                entry["notified"] = "skipped"
+                save_uploaded(uploaded)
+                continue
+            event = find_calendar_event(cal, meeting_code, start, options.get("event_window_hours", 6))
+            if event is None:
+                print(f"No calendar event matched meeting {meeting_code}; no email sent.", file=sys.stderr)
+                entry["notified"] = "skipped"
+                save_uploaded(uploaded)
+                continue
+            key = calendar_event_key(event, meeting_code)
+            if key not in grouped:
+                grouped[key] = (event, [])
+            grouped[key][1].append((file_id, entry, start, rule_for_upload_entry(entry)))
     except (HttpError, OSError, RuntimeError, SystemExit) as exc:
         print(f"Email notification failed: {exc}", file=sys.stderr)
-        entry["notified"] = False
-    else:
-        entry["notified"] = result or "skipped"
-    save_uploaded(uploaded)
+        return
 
-
-def retry_failed_notifications(uploaded: dict) -> None:
-    """Retry emails that failed earlier (marked notified == False)."""
-    meet = meet_service(interactive=False)
-    for file_id, entry in list(uploaded["uploads"].items()):
-        if entry.get("notified") is not False or not entry.get("video_id"):
-            continue
-        start = None
-        found = find_recording_record(meet, file_id)
-        if found:
-            start = found[1].get("startTime") or found[0].get("startTime")
-        notify_uploaded_video(uploaded, file_id, start, entry.get("name", file_id))
+    for event, items in grouped.values():
+        try:
+            result = send_meeting_notification(gmail, event, items)
+        except (HttpError, OSError, RuntimeError, SystemExit) as exc:
+            print(f"Email notification failed: {exc}", file=sys.stderr)
+        else:
+            for _, entry, *_ in items:
+                entry["notified"] = result or "skipped"
+            save_uploaded(uploaded)
 
 
 def playlist_name_for_participants(participants: set[str]) -> str:
-    for rule in ROUTING_RULES:
-        if rule["attendee"] in participants:
-            return rule["playlist_name"]
-    return "unsorted"
+    rule = matching_routing_rule(participants)
+    return rule["playlist_name"] if rule else "unsorted"
 
 
 def choose_playlist(yt, participants: set[str]) -> tuple[str, str]:
@@ -732,13 +811,15 @@ def add_to_playlist(yt, playlist_id: str, video_id: str) -> None:
 
 
 def track_uploaded_video(uploaded: dict, video: dict, video_id: str,
-                         playlist_id: str | None, playlist_name: str | None) -> None:
+                         playlist_id: str | None, playlist_name: str | None,
+                         title: str | None = None, recording_start: str | None = None,
+                         routing_attendee: str | None = None, notify_pending: bool = False) -> None:
     """Persist the YouTube ID before attempting any playlist mutation."""
     created_time = video["createdTime"]
     previous = uploaded.get("last_uploaded_time")
     if not previous or parse_api_time(created_time) > parse_api_time(previous):
         uploaded["last_uploaded_time"] = created_time
-    uploaded["uploads"][video["id"]] = {
+    entry = {
         "name": video["name"],
         "created_time": created_time,
         "uploaded_at": datetime.now(timezone.utc).isoformat(),
@@ -747,6 +828,15 @@ def track_uploaded_video(uploaded: dict, video: dict, video_id: str,
         "playlist_pending": playlist_id is not None,
         "video_id": video_id,
     }
+    if title:
+        entry["title"] = title
+    if recording_start:
+        entry["recording_start"] = recording_start
+    if routing_attendee:
+        entry["routing_attendee"] = routing_attendee
+    if notify_pending:
+        entry["notified"] = False
+    uploaded["uploads"][video["id"]] = entry
     try:
         save_uploaded(uploaded)
     except OSError as exc:
@@ -1011,20 +1101,35 @@ def routine_upload_dry_test(args) -> None:
 
     print(f"\nFound {len(new_videos)} new recording(s) to upload:\n")
 
+    email_enabled = bool(SETTINGS.get("email_notifications", {}).get("enabled"))
+    cal = None
+    email_groups: dict[tuple, tuple[dict, list[dict | None]]] = {}
     for video in new_videos:
         participants, recording_start = get_recording_context(meet, video["id"])
+        rule = matching_routing_rule(participants)
         title = title_for_recording(video, participants, recording_start)
-        playlist_name = playlist_name_for_participants(participants)
+        playlist_name = rule["playlist_name"] if rule else "unsorted"
         print(f"  {title[:50]:50} → {playlist_name}")
-        if SETTINGS.get("email_notifications", {}).get("enabled") and recording_start:
+        if email_enabled and recording_start:
             code = get_meeting_code(meet, video["id"])
-            event = code and find_calendar_event(
-                calendar_service(interactive=False), code, recording_start,
-                SETTINGS["email_notifications"].get("event_window_hours", 6))
-            count = len(event_attendee_emails(event)) if event else 0
-            print(f"    email: {count} attendee(s) from calendar"
-                  + (" (test mode: sent only to test recipients)"
-                     if SETTINGS["email_notifications"].get("test_mode", True) else ""))
+            if code:
+                cal = cal or calendar_service(interactive=False)
+                event = find_calendar_event(
+                    cal, code, recording_start,
+                    SETTINGS["email_notifications"].get("event_window_hours", 6))
+                if event:
+                    key = calendar_event_key(event, code)
+                    if key not in email_groups:
+                        email_groups[key] = (event, [])
+                    email_groups[key][1].append(rule)
+
+    if email_enabled:
+        suffix = (" (test mode: sent only to test recipients)"
+                  if SETTINGS["email_notifications"].get("test_mode", True) else "")
+        for event, rules in email_groups.values():
+            rule = highest_priority_rule(rules)
+            count = len(event_attendee_emails(event, excluded_notification_emails(rule)))
+            print(f"  email ({len(rules)} recording(s)): {count} attendee(s) from calendar{suffix}")
 
     print(f"\nDry run complete. {len(new_videos)} video(s) would be uploaded.")
 
@@ -1044,8 +1149,6 @@ def _routine_upload(args) -> None:
     meet = meet_service(interactive=False)
     uploaded = load_uploaded()
     resume_pending_playlists(yt, uploaded)
-    if SETTINGS.get("email_notifications", {}).get("enabled"):
-        retry_failed_notifications(uploaded)
     before_migration = json.dumps(uploaded, sort_keys=True)
     last_uploaded_time = routine_watermark(drive, uploaded)
     if json.dumps(uploaded, sort_keys=True) != before_migration:
@@ -1053,38 +1156,41 @@ def _routine_upload(args) -> None:
 
     videos = sorted(recording_files(drive, recording_query(last_uploaded_time)),
                     key=lambda video: parse_api_time(video["createdTime"]))
-    if not videos:
-        print("No new recordings found.")
-        return
-
     uploaded_ids = set(uploaded["uploads"])
     new_videos = [v for v in videos if v["id"] not in uploaded_ids]
+    email_enabled = bool(SETTINGS.get("email_notifications", {}).get("enabled"))
 
-    if not new_videos:
+    if not videos:
+        print("No new recordings found.")
+    elif not new_videos:
         print("All recent recordings already uploaded.")
-        return
-
-    print(f"Found {len(new_videos)} new recording(s) to upload.\n")
-
-    for video in new_videos:
-        print(f"Uploading: {video['name']}")
-        participants, recording_start = get_recording_context(meet, video["id"])
-        playlist_id, playlist_name = choose_playlist(yt, participants)
-        stream, metadata = get_file_stream_from_drive(drive, video["id"])
-        with stream:
-            video_id = upload_to_youtube_from_stream(
-                yt, stream, title_for_recording(video, participants, recording_start)[:100], "", args.privacy, [],
-                metadata["mimeType"],
+    else:
+        print(f"Found {len(new_videos)} new recording(s) to upload.\n")
+        for video in new_videos:
+            print(f"Uploading: {video['name']}")
+            participants, recording_start = get_recording_context(meet, video["id"])
+            rule = matching_routing_rule(participants)
+            playlist_id, playlist_name = choose_playlist(yt, participants)
+            title = title_for_recording(video, participants, recording_start)[:100]
+            stream, metadata = get_file_stream_from_drive(drive, video["id"])
+            with stream:
+                video_id = upload_to_youtube_from_stream(
+                    yt, stream, title, "", args.privacy, [], metadata["mimeType"],
+                )
+            print(f"Uploaded: https://youtu.be/{video_id}")
+            track_uploaded_video(
+                uploaded, video, video_id, playlist_id, playlist_name,
+                title=title, recording_start=recording_start,
+                routing_attendee=rule["attendee"] if rule else None,
+                notify_pending=email_enabled,
             )
-        print(f"Uploaded: https://youtu.be/{video_id}")
-        track_uploaded_video(uploaded, video, video_id, playlist_id, playlist_name)
-        complete_playlist(yt, uploaded, video["id"])
-        print(f"✓ {playlist_name}")
-        notify_uploaded_video(uploaded, video["id"], recording_start,
-                              title_for_recording(video, participants, recording_start)[:100])
-        print()
+            complete_playlist(yt, uploaded, video["id"])
+            print(f"✓ {playlist_name}\n")
 
-    print(f"Routine complete. {len(new_videos)} video(s) uploaded. Saved to {UPLOADED_LOG.name}")
+        print(f"Routine complete. {len(new_videos)} video(s) uploaded. Saved to {UPLOADED_LOG.name}")
+
+    if email_enabled:
+        notify_pending_uploads(uploaded)
 
 
 def build_parser() -> argparse.ArgumentParser:

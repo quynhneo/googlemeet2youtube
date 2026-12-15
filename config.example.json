@@ -9,7 +9,8 @@
     {
       "attendee": "Example Host",
       "playlist_name": "Example Playlist",
-      "playlist_id": "REPLACE_WITH_PLAYLIST_ID"
+      "playlist_id": "REPLACE_WITH_PLAYLIST_ID",
+      "exclude_emails": []
     }
   ],
   "excluded_participants": ["Example Bot"],
@@ -17,8 +18,10 @@
     "enabled": false,
     "test_mode": true,
     "test_recipients": ["you@example.com"],
+    "excluded_recipients": [],
     "event_window_hours": 6,
     "subject": "Meeting recording {year}/{month}/{day}",
-    "body": "Please watch the recording of the meeting on {year}/{month}/{day}."
+    "body": "Please watch the recording of the meeting on {year}/{month}/{day}.",
+    "part_label": "Part {part}"
   }
 }

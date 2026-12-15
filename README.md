@@ -112,11 +112,13 @@ a stale upload lock until confirming no upload process is running.
 
 ## Email notifications
 
-After each successful upload, the routine can email the YouTube link to the
-guests of the matching Google Calendar event. The event is found by the Meet
+After uploading new recordings, the routine can email YouTube links to the
+guests of the matching Google Calendar event, combining multiple recordings from
+the same calendar event into one message. The event is found by the Meet
 meeting code within `event_window_hours` of the recording start, on the
 authorized account's primary calendar. Declined guests are included; the
-organizer and rooms are excluded. Recipients are sent as Bcc. Add to the private
+organizer, rooms, `excluded_recipients`, and any `exclude_emails` on the matched
+routing rule are excluded. Recipients are sent as Bcc. Add to the private
 `config.json`:
 
 ```json
@@ -124,19 +126,21 @@ organizer and rooms are excluded. Recipients are sent as Bcc. Add to the private
   "enabled": true,
   "test_mode": true,
   "test_recipients": ["you@example.com"],
+  "excluded_recipients": ["skip@example.com"],
   "event_window_hours": 6
 }
 ```
 
 The optional `subject` and `body` settings are templates that may use the
 `{day}`, `{month}` and `{year}` placeholders (default subject: `Meeting recording
-{year}/{month}/{day}`). The email body is the `body` text, then the recording
-title and link.
+{year}/{month}/{day}`). The email body is the `body` text, then each recording
+title and link; when multiple recordings belong to the same event, each heading
+is prefixed with `part_label` (default: `Part {part}`).
 
 The date is the meeting date in the configured timezone. While `test_mode` is
 true (the default), only `test_recipients` receive the
 email, with a `[TEST]` note listing who would have received it. Set it to
-`false` to email the real attendees. Each video is emailed once; a failed send
+`false` to email the real attendees. Each meeting batch is emailed once; a failed send
 never fails the upload and is retried on the next routine run. Enable the
 Google Calendar and Gmail APIs in the Cloud project, add the
 `calendar.readonly` and `gmail.send` scopes to the consent screen, then run
