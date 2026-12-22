@@ -27,6 +27,10 @@ def load_settings():
     ):
         raise ValueError("routing_rules must be a list of attendee, playlist_name, and playlist_id objects.")
     for rule in rules:
+        if "title_name" in rule and (
+            not isinstance(rule["title_name"], str) or not rule["title_name"].strip()
+        ):
+            raise ValueError("routing_rules title_name must be a nonempty string.")
         rule_excluded = rule.get("exclude_emails", [])
         if not isinstance(rule_excluded, list) or any(
             not isinstance(address, str) or "@" not in address for address in rule_excluded

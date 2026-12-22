@@ -250,6 +250,23 @@ class UploadWorkflowTest(ConfiguredTest):
                                              "2024-11-06T04:30:00Z")
         self.assertEqual(title, "2024 11 05 | Example Host A")
 
+    def test_title_uses_optional_title_name_while_matching_meet_attendee(self):
+        item = video("file", "2024-11-06T05:10:00Z")
+        rules = [
+            {"attendee": "meetLoginName", "title_name": "Formal Display Name",
+             "playlist_name": "Playlist A", "playlist_id": "id-a"},
+        ]
+        with patch.object(ytmanage, "ROUTING_RULES", rules):
+            self.assertEqual(
+                ytmanage.title_for_recording(item, {"meetLoginName"}, "2024-11-06T04:30:00Z"),
+                "2024 11 05 | Formal Display Name",
+            )
+            self.assertEqual(ytmanage.playlist_name_for_participants({"meetLoginName"}), "Playlist A")
+            self.assertEqual(
+                ytmanage.title_for_recording(item, {"Formal Display Name"}, "2024-11-06T04:30:00Z"),
+                "2024 11 05 | Meeting",
+            )
+
 
 class EmailNotificationTest(ConfiguredTest):
     EVENT = {
@@ -534,12 +551,18 @@ class EmailNotificationTest(ConfiguredTest):
                     config.write_text(json.dumps({**base, "email_notifications": bad}))
                     with self.assertRaises(ValueError):
                         settings.load_settings()
-                bad_rule = [{"attendee": "Host", "playlist_name": "Talks", "playlist_id": "id-1",
-                             "exclude_emails": ["invalid"]}]
-                config.write_text(json.dumps({**base, "routing_rules": bad_rule}))
-                with self.assertRaises(ValueError):
-                    settings.load_settings()
-                good_rule = [{"attendee": "Host", "playlist_name": "Talks", "playlist_id": "id-1",
+                for bad_rule in (
+                    [{"attendee": "Host", "playlist_name": "Talks", "playlist_id": "id-1",
+                      "exclude_emails": ["invalid"]}],
+                    [{"attendee": "Host", "title_name": "", "playlist_name": "Talks", "playlist_id": "id-1"}],
+                    [{"attendee": "Host", "title_name": "   ", "playlist_name": "Talks", "playlist_id": "id-1"}],
+                    [{"attendee": "Host", "title_name": 42, "playlist_name": "Talks", "playlist_id": "id-1"}],
+                ):
+                    config.write_text(json.dumps({**base, "routing_rules": bad_rule}))
+                    with self.assertRaises(ValueError):
+                        settings.load_settings()
+                good_rule = [{"attendee": "hostLogin", "title_name": "Host Display",
+                              "playlist_name": "Talks", "playlist_id": "id-1",
                               "exclude_emails": ["skip@example.com"]}]
                 good = {"enabled": True, "test_recipients": ["a@example.com"],
                         "excluded_recipients": ["global@example.com"], "part_label": "Part {part}",

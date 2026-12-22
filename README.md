@@ -95,8 +95,9 @@ schedule, keeps a private backup of the old agent, and refuses to change a job
 that is running or due. It does not update paths if the project itself moved.
 
 Recordings are matched to Meet conferences by Drive file ID. Ordered routing
-rules select the first matching participant and playlist; unmatched recordings
-go to an `unsorted` playlist. Dates use the configured timezone. Drive
+rules match the Meet participant display name (`attendee`), use optional
+`title_name` in the video title, and select the target playlist; unmatched
+recordings go to an `unsorted` playlist. Dates use the configured timezone. Drive
 discovery searches for video filenames containing `Recording`.
 
 The archive command creates a CSV and a JSON snapshot containing conference,

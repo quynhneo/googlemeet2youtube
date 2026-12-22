@@ -246,7 +246,7 @@ def matching_routing_rule(participants: set[str]) -> dict | None:
 def title_for_recording(video: dict, participants: set[str], recording_start: str | None = None) -> str:
     meeting_date = parse_api_time(recording_start or video["createdTime"]).astimezone(DISPLAY_TIMEZONE).strftime("%Y %m %d")
     rule = matching_routing_rule(participants)
-    key_name = rule["attendee"] if rule else "Meeting"
+    key_name = (rule.get("title_name") or rule["attendee"]) if rule else "Meeting"
     return f"{meeting_date} | {key_name}"
 
 
@@ -555,7 +555,9 @@ def find_calendar_event(cal, meeting_code: str, start: str, window_hours: int) -
 def rule_for_upload_entry(entry: dict) -> dict | None:
     attendee = entry.get("routing_attendee")
     if attendee:
-        return next((rule for rule in ROUTING_RULES if rule["attendee"] == attendee), None)
+        matched = next((rule for rule in ROUTING_RULES if rule["attendee"] == attendee), None)
+        if matched is not None:
+            return matched
     playlist = entry.get("playlist")
     if playlist and playlist != "unsorted":
         return next((rule for rule in ROUTING_RULES if rule["playlist_name"] == playlist), None)

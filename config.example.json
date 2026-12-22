@@ -8,6 +8,7 @@
   "routing_rules": [
     {
       "attendee": "Example Host",
+      "title_name": "Example Host",
       "playlist_name": "Example Playlist",
       "playlist_id": "REPLACE_WITH_PLAYLIST_ID",
       "exclude_emails": []
