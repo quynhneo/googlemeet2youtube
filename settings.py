@@ -45,9 +45,16 @@ def load_settings():
     notifications = settings.get("email_notifications", {})
     if not isinstance(notifications, dict):
         raise ValueError("email_notifications must be an object.")
-    for key in ("enabled", "test_mode"):
+    for key in ("enabled", "test_mode", "require_approval"):
         if not isinstance(notifications.get(key, False), bool):
             raise ValueError(f"email_notifications.{key} must be true or false.")
+    approver = notifications.get("approver_email", "")
+    if not isinstance(approver, str) or (
+        approver and ("@" not in approver.strip() or " " in approver.strip())
+    ):
+        raise ValueError("email_notifications.approver_email must be an email address.")
+    if notifications.get("require_approval") and not approver.strip():
+        raise ValueError("email_notifications.approver_email is required while require_approval is on.")
     for key in ("test_recipients", "excluded_recipients"):
         addresses = notifications.get(key, [])
         if not isinstance(addresses, list) or any(
@@ -75,6 +82,9 @@ def load_settings():
     window = notifications.get("event_window_hours", 6)
     if not isinstance(window, int) or isinstance(window, bool) or not 1 <= window <= 24:
         raise ValueError("email_notifications.event_window_hours must be an integer from 1 to 24.")
+    expiry = notifications.get("approval_expiry_hours", 168)
+    if not isinstance(expiry, int) or isinstance(expiry, bool) or expiry < 1:
+        raise ValueError("email_notifications.approval_expiry_hours must be a positive integer.")
     if notifications.get("test_mode", True) and notifications.get("enabled") and not recipients:
         raise ValueError("email_notifications.test_recipients is required while test_mode is on.")
     playlist_ids = {}

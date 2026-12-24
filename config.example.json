@@ -18,6 +18,9 @@
   "email_notifications": {
     "enabled": false,
     "test_mode": true,
+    "require_approval": false,
+    "approver_email": "owner@example.com",
+    "approval_expiry_hours": 168,
     "test_recipients": ["you@example.com"],
     "excluded_recipients": [],
     "event_window_hours": 6,

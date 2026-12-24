@@ -169,6 +169,17 @@ def run_command(command):
                           cwd=PROJECT_DIR, check=False).returncode
 
 
+def has_pending_approvals():
+    uploaded_path = DATA_DIR / "uploaded.json"
+    if not uploaded_path.is_file():
+        return False
+    try:
+        data = json.loads(uploaded_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return isinstance(data, dict) and bool(data.get("pending_approvals"))
+
+
 def run_due():
     print(f"Scheduler Python: {sys.version.split()[0]}.", flush=True)
     with scheduler_lock() as acquired:
@@ -183,6 +194,10 @@ def run_due():
                 notify("A previous routine was interrupted. Check the log before retrying.")
             print("A previous routine failed or was interrupted; inspect YouTube and the logs before resetting.", file=sys.stderr)
             return 1
+        if has_pending_approvals():
+            print("Checking pending email approvals.", flush=True)
+            if run_command("check-email-approvals"):
+                print("Email approval check failed; it will be retried.", file=sys.stderr)
         now = local_now()
         next_time = datetime.fromisoformat(state["next_due"])
         if not due(next_time, now):

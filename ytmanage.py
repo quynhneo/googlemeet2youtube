@@ -5,14 +5,17 @@ from __future__ import annotations
 import argparse
 import base64
 import csv
+import html
 import io
 import itertools
 import json
 import os
+import re
 import sys
 import tempfile
 from contextlib import contextmanager
 from email.message import EmailMessage
+from email.utils import make_msgid, parseaddr
 from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -138,6 +141,12 @@ def load_uploaded() -> dict:
     if any(not isinstance(fid, str) or not isinstance(entry, dict)
            for fid, entry in data["uploads"].items()):
         raise ValueError(f"Invalid upload entries in {UPLOADED_LOG}")
+    if "pending_approvals" in data and (
+        not isinstance(data["pending_approvals"], dict)
+        or any(not isinstance(aid, str) or not isinstance(item, dict)
+               for aid, item in data["pending_approvals"].items())
+    ):
+        raise ValueError(f"Invalid pending_approvals in {UPLOADED_LOG}")
     if data.get("last_uploaded_time"):
         parse_api_time(data["last_uploaded_time"])
     return data
@@ -596,6 +605,18 @@ def event_attendee_emails(event: dict, excluded: set[str] | frozenset[str] = fro
 DEFAULT_EMAIL_SUBJECT = "Meeting recording {year}/{month}/{day}"
 DEFAULT_EMAIL_BODY = "Please watch the recording of the meeting on {year}/{month}/{day}."
 DEFAULT_EMAIL_PART_LABEL = "Part {part}"
+DEFAULT_APPROVAL_EXPIRY_HOURS = 168
+
+
+def approval_expiry_hours() -> int:
+    return int(SETTINGS.get("email_notifications", {}).get("approval_expiry_hours", DEFAULT_APPROVAL_EXPIRY_HOURS))
+
+
+def format_expiry_duration(hours: int) -> str:
+    if hours % 24 == 0:
+        days = hours // 24
+        return f"{days} day" if days == 1 else f"{days} days"
+    return f"{hours} hour" if hours == 1 else f"{hours} hours"
 
 
 def render_email_text(template: str, recording_start: str) -> str:
@@ -630,16 +651,22 @@ def format_email_videos(videos: list[tuple[str, str]]) -> str:
     return "\n\n".join(blocks)
 
 
+def send_raw_bcc_email(gmail, recipients: list[str], subject: str, body: str) -> None:
+    message = EmailMessage()
+    message["Bcc"] = ", ".join(recipients)
+    message["Subject"] = subject
+    message.set_content(body)
+    encoded = base64.urlsafe_b64encode(message.as_bytes()).decode()
+    gmail.users().messages().send(userId="me", body={"raw": encoded}).execute()
+
+
 def send_video_link_email(gmail, recipients: list[str], recording_start: str,
                           videos: list[tuple[str, str]] | str, url: str | None = None,
                           note: str = "") -> None:
     items = [(videos, url)] if isinstance(videos, str) else list(videos)
-    message = EmailMessage()
-    message["Bcc"] = ", ".join(recipients)
-    message["Subject"] = email_subject(recording_start)
-    message.set_content(f"{note}{email_intro(recording_start)}\n\n{format_email_videos(items)}\n")
-    encoded = base64.urlsafe_b64encode(message.as_bytes()).decode()
-    gmail.users().messages().send(userId="me", body={"raw": encoded}).execute()
+    subject = email_subject(recording_start)
+    body = f"{note}{email_intro(recording_start)}\n\n{format_email_videos(items)}\n"
+    send_raw_bcc_email(gmail, recipients, subject, body)
 
 
 def calendar_event_key(event: dict, meeting_code: str) -> tuple:
@@ -649,9 +676,9 @@ def calendar_event_key(event: dict, meeting_code: str) -> tuple:
     return ("code_start", meeting_code, start)
 
 
-def send_meeting_notification(gmail, event: dict,
-                              items: list[tuple[str, dict, str, dict | None]]) -> str | None:
-    """Email one combined message for all recordings matched to the same calendar event."""
+def prepare_meeting_notification(event: dict,
+                                 items: list[tuple[str, dict, str, dict | None]]) -> dict | None:
+    """Build the combined notification payload and recipient/exclusion breakdown for a meeting."""
     options = SETTINGS.get("email_notifications", {})
     epoch = datetime.min.replace(tzinfo=timezone.utc)
     ordered = sorted(
@@ -663,28 +690,420 @@ def send_meeting_notification(gmail, event: dict,
         ),
     )
     rule = highest_priority_rule([item[3] for item in ordered])
-    attendees = event_attendee_emails(event, excluded_notification_emails(rule))
+    configured_excluded = sorted(excluded_notification_emails(rule))
+    all_guests = event_attendee_emails(event)
+    attendees = event_attendee_emails(event, set(configured_excluded))
     if not attendees:
         return None
+    calendar_excluded = sorted(set(all_guests) - set(attendees))
+    organizer_email = ((event.get("organizer") or {}).get("email") or "").strip().lower()
+    playlist_name = rule["playlist_name"] if rule else "unsorted"
     earliest_start = ordered[0][2]
     videos = [(entry.get("title") or entry.get("name", file_id), f"https://youtu.be/{entry['video_id']}")
               for file_id, entry, *_ in ordered]
+    subject = email_subject(earliest_start)
     if options.get("test_mode", True):
+        delivery_mode = "test"
+        recipients = list(options["test_recipients"])
         note = (f"[TEST] In live mode this would be sent to {len(attendees)} attendee(s):\n"
                 + "\n".join(attendees) + "\n\n")
-        send_video_link_email(gmail, options["test_recipients"], earliest_start, videos, note=note)
-        print(f"Test email sent to {', '.join(options['test_recipients'])}.")
+    else:
+        delivery_mode = "live"
+        recipients = list(attendees)
+        note = ""
+    body = f"{note}{email_intro(earliest_start)}\n\n{format_email_videos(videos)}\n"
+    return {
+        "ordered": ordered,
+        "playlist_name": playlist_name,
+        "delivery_mode": delivery_mode,
+        "recipients": recipients,
+        "live_attendees": attendees,
+        "configured_excluded": configured_excluded,
+        "calendar_excluded": calendar_excluded,
+        "organizer_email": organizer_email,
+        "earliest_start": earliest_start,
+        "videos": videos,
+        "note": note,
+        "subject": subject,
+        "body": body,
+    }
+
+
+def format_approval_draft(
+    mass_subject: str,
+    mass_body: str,
+    recipients: list[str],
+    live_attendees: list[str],
+    configured_excluded: list[str],
+    calendar_excluded: list[str],
+    organizer_email: str,
+    playlist_name: str,
+    delivery_mode: str,
+    banner: str = "",
+) -> str:
+    lines = []
+    if banner:
+        lines.extend([banner, ""])
+    expiry_text = format_expiry_duration(approval_expiry_hours())
+    lines.extend([
+        f"Reply YES on the first line to send this email, or NO to cancel (expires after {expiry_text}).",
+        "",
+        f"Playlist: {playlist_name}",
+    ])
+    if delivery_mode == "test":
+        lines.append(
+            f"Delivery mode: TEST MODE (will send only to test_recipients: {', '.join(recipients)}; "
+            f"{len(live_attendees)} live attendee(s) matched)"
+        )
+    else:
+        lines.append(f"Delivery mode: LIVE (Bcc to {len(recipients)} recipient(s))")
+    lines.append("")
+    calendar_excluded_set = set(calendar_excluded)
+    if configured_excluded:
+        lines.append(
+            f"Excluded emails ({len(configured_excluded)} configured; "
+            f"{len(calendar_excluded)} removed from calendar invite):"
+        )
+        for address in configured_excluded:
+            tag = (" (on calendar invite — excluded)"
+                   if address in calendar_excluded_set else " (configured exclusion)")
+            lines.append(f"- {address}{tag}")
+    else:
+        lines.append("Excluded emails (0): (none)")
+    if organizer_email:
+        lines.append(f"Organizer excluded automatically: {organizer_email}")
+    lines.extend(["", f"Recipients to be Bcc'd ({len(recipients)}):"])
+    for address in recipients:
+        lines.append(f"- {address}")
+    lines.extend([
+        "",
+        "-" * 70,
+        "DRAFT EMAIL PREVIEW",
+        "-" * 70,
+        f"Subject: {mass_subject}",
+        "",
+        mass_body.rstrip("\n"),
+        "",
+    ])
+    return "\n".join(lines)
+
+
+def send_approval_request_email(gmail, approver_email: str, subject: str, draft_text: str) -> dict:
+    rfc_message_id = make_msgid(domain="googlemeet2youtube.local")
+    message = EmailMessage()
+    message["To"] = approver_email
+    message["Subject"] = subject
+    message["Message-ID"] = rfc_message_id
+    message["X-GoogleMeet2YouTube"] = "approval-request"
+    message.set_content(draft_text)
+    encoded = base64.urlsafe_b64encode(message.as_bytes()).decode()
+    sent = gmail.users().messages().send(userId="me", body={"raw": encoded}).execute()
+    return {
+        "id": sent["id"],
+        "threadId": sent.get("threadId", sent["id"]),
+        "rfc_message_id": rfc_message_id,
+    }
+
+
+def send_approval_status_reply(gmail, record: dict, status_text: str) -> None:
+    message = EmailMessage()
+    message["To"] = record["approver_email"]
+    message["Subject"] = f"Re: [APPROVAL REQUIRED] {record['subject']}"
+    if record.get("rfc_message_id"):
+        message["In-Reply-To"] = record["rfc_message_id"]
+        message["References"] = record["rfc_message_id"]
+    message["X-GoogleMeet2YouTube"] = "approval-status"
+    message.set_content(status_text + "\n")
+    encoded = base64.urlsafe_b64encode(message.as_bytes()).decode()
+    gmail.users().messages().send(
+        userId="me", body={"raw": encoded, "threadId": record["thread_id"]}
+    ).execute()
+
+
+def decode_gmail_body(body: dict) -> str:
+    data = (body or {}).get("data", "")
+    if not data:
+        return ""
+    padded = data + "=" * (-len(data) % 4)
+    return base64.urlsafe_b64decode(padded).decode("utf-8", errors="replace")
+
+
+def strip_html_to_text(raw_html: str) -> str:
+    cleaned = re.sub(r"(?is)<(script|style|head)\b.*?>.*?</\1>", "", raw_html)
+    cleaned = re.sub(r"(?is)<div\b[^>]*class=[\"'][^\"']*gmail_quote[^\"']*[\"'][^>]*>.*$", "", cleaned)
+    cleaned = re.sub(r"(?is)<blockquote\b.*?>.*?</blockquote>", "", cleaned)
+    cleaned = re.sub(r"(?i)<br\s*/?>", "\n", cleaned)
+    cleaned = re.sub(r"(?i)</(p|div|li|tr|h[1-6])>", "\n", cleaned)
+    cleaned = re.sub(r"<[^>]+>", "", cleaned)
+    return html.unescape(cleaned)
+
+
+def extract_gmail_message_text(payload: dict) -> str:
+    mime_type = (payload.get("mimeType") or "").lower()
+    if mime_type == "text/plain":
+        return decode_gmail_body(payload.get("body", {}))
+    parts = payload.get("parts") or []
+    for part in parts:
+        if (part.get("mimeType") or "").lower() == "text/plain":
+            text = decode_gmail_body(part.get("body", {}))
+            if text.strip():
+                return text
+    for part in parts:
+        if (part.get("mimeType") or "").lower().startswith("multipart/"):
+            text = extract_gmail_message_text(part)
+            if text.strip():
+                return text
+    if mime_type == "text/html":
+        return strip_html_to_text(decode_gmail_body(payload.get("body", {})))
+    for part in parts:
+        if (part.get("mimeType") or "").lower() == "text/html":
+            text = strip_html_to_text(decode_gmail_body(part.get("body", {})))
+            if text.strip():
+                return text
+    return decode_gmail_body(payload.get("body", {}))
+
+
+QUOTE_BOUNDARY_RE = re.compile(
+    r"^(?:On\s+.+wrote:|Vào\s+.+đã viết:|From:\s+.+|"
+    r"_{5,}|-{2,}\s*(?:Original Message|Forwarded message)\s*-{2,})\s*$",
+    flags=re.IGNORECASE,
+)
+
+
+def parse_approval_reply(text: str) -> tuple[str, str]:
+    """Return ('approved' | 'rejected', first_unquoted_line) from an approver's reply."""
+    lines = text.splitlines()
+    unquoted = []
+    for index, raw_line in enumerate(lines):
+        stripped = raw_line.strip()
+        if stripped.startswith(">") or QUOTE_BOUNDARY_RE.match(stripped):
+            break
+        if re.match(r"^(?:On|Vào)\s+", stripped, flags=re.IGNORECASE) and any(
+            re.search(r"(?:wrote:|đã viết:)\s*$", lines[lookahead].strip(), flags=re.IGNORECASE)
+            for lookahead in range(index + 1, min(index + 4, len(lines)))
+        ):
+            break
+        unquoted.append(stripped)
+    first_line = next((line for line in unquoted if line), "")
+    token = re.sub(r"^[\s\"'`]+|[\s\"'`.!,;:?]+$", "", first_line).casefold()
+    if token in {"yes", "y"}:
+        return "approved", first_line
+    return "rejected", first_line
+
+
+def find_approver_decision(thread: dict, record: dict) -> tuple[str, str] | None:
+    """Inspect a Gmail thread for the approver's latest reply after the request message."""
+    messages = thread.get("messages") or []
+    request_id = record.get("request_message_id")
+    approver = record["approver_email"].strip().lower()
+    has_request = any(msg.get("id") == request_id for msg in messages)
+    seen_request = not has_request
+    latest_decision = None
+    for msg in messages:
+        if msg.get("id") == request_id:
+            seen_request = True
+            continue
+        if not seen_request:
+            continue
+        if "DRAFT" in (msg.get("labelIds") or []):
+            continue
+        payload = msg.get("payload") or {}
+        headers = {header["name"].lower(): header.get("value", "")
+                   for header in (payload.get("headers") or []) if header.get("name")}
+        if "x-googlemeet2youtube" in headers:
+            continue
+        if headers.get("auto-submitted", "no").strip().lower() != "no":
+            continue
+        sender = parseaddr(headers.get("from", ""))[1].strip().lower()
+        if sender != approver:
+            continue
+        text = extract_gmail_message_text(payload)
+        latest_decision = parse_approval_reply(text)
+    return latest_decision
+
+
+def check_pending_approvals(uploaded: dict, gmail=None, now: datetime | None = None) -> int:
+    """Process any pending email approvals; returns the number of resolved requests."""
+    pending = uploaded.get("pending_approvals")
+    if not isinstance(pending, dict) or not pending:
+        return 0
+    gmail = gmail or gmail_service(interactive=False)
+    current_time = now or datetime.now(timezone.utc)
+    expiry_window = timedelta(hours=approval_expiry_hours())
+    resolved = 0
+    for approval_id, record in list(pending.items()):
+        now_iso = current_time.isoformat()
+        requested_at = record.get("requested_at")
+        if requested_at and current_time - parse_api_time(requested_at) >= expiry_window:
+            for file_id in record.get("file_ids", []):
+                if file_id in uploaded["uploads"]:
+                    uploaded["uploads"][file_id]["notified"] = "expired"
+                    uploaded["uploads"][file_id]["expired_at"] = now_iso
+            del pending[approval_id]
+            if not pending:
+                uploaded.pop("pending_approvals", None)
+            save_uploaded(uploaded)
+            resolved += 1
+            print(f"Approval request {approval_id} expired; mass email cancelled.")
+            try:
+                send_approval_status_reply(
+                    gmail, record,
+                    f"Approval request expired after {format_expiry_duration(approval_expiry_hours())} "
+                    "without approval — mass email was not sent.",
+                )
+            except (HttpError, OSError) as exc:
+                print(f"Warning: could not send expiration confirmation reply: {exc}", file=sys.stderr)
+            continue
+        try:
+            thread = gmail.users().threads().get(
+                userId="me", id=record["thread_id"], format="full"
+            ).execute()
+        except HttpError as exc:
+            if getattr(exc.resp, "status", None) == 404:
+                for file_id in record.get("file_ids", []):
+                    if file_id in uploaded["uploads"]:
+                        uploaded["uploads"][file_id]["notified"] = "rejected"
+                        uploaded["uploads"][file_id]["rejected_at"] = now_iso
+                del pending[approval_id]
+                if not pending:
+                    uploaded.pop("pending_approvals", None)
+                save_uploaded(uploaded)
+                resolved += 1
+                print(
+                    f"Approval thread {record['thread_id']} was deleted; mass email cancelled.",
+                    file=sys.stderr,
+                )
+            else:
+                print(f"Email approval check failed for {approval_id}: {exc}", file=sys.stderr)
+            continue
+        except OSError as exc:
+            print(f"Email approval check failed for {approval_id}: {exc}", file=sys.stderr)
+            continue
+
+        outcome = find_approver_decision(thread, record)
+        if outcome is None:
+            continue
+        decision, reply_line = outcome
+        if decision == "approved":
+            try:
+                send_raw_bcc_email(gmail, record["recipients"], record["subject"], record["body"])
+            except (HttpError, OSError) as exc:
+                print(f"Failed to send approved email for {approval_id}: {exc}", file=sys.stderr)
+                continue
+            for file_id in record.get("file_ids", []):
+                if file_id in uploaded["uploads"]:
+                    uploaded["uploads"][file_id]["notified"] = record["delivery_mode"]
+                    uploaded["uploads"][file_id]["approved_at"] = now_iso
+            del pending[approval_id]
+            if not pending:
+                uploaded.pop("pending_approvals", None)
+            save_uploaded(uploaded)
+            resolved += 1
+            print(f"Approved by {record['approver_email']}; emailed {len(record['recipients'])} recipient(s).")
+            try:
+                send_approval_status_reply(
+                    gmail, record, f"Approved — email sent to {len(record['recipients'])} recipient(s)."
+                )
+            except (HttpError, OSError) as exc:
+                print(f"Warning: could not send approval confirmation reply: {exc}", file=sys.stderr)
+        else:
+            for file_id in record.get("file_ids", []):
+                if file_id in uploaded["uploads"]:
+                    uploaded["uploads"][file_id]["notified"] = "rejected"
+                    uploaded["uploads"][file_id]["rejected_at"] = now_iso
+            del pending[approval_id]
+            if not pending:
+                uploaded.pop("pending_approvals", None)
+            save_uploaded(uploaded)
+            resolved += 1
+            print(
+                f"Not approved by {record['approver_email']} "
+                f"(reply: {reply_line or '<empty>'}); mass email cancelled."
+            )
+            try:
+                send_approval_status_reply(
+                    gmail, record, "Cancelled (reply was not YES) — mass email was not sent."
+                )
+            except (HttpError, OSError) as exc:
+                print(f"Warning: could not send cancellation confirmation reply: {exc}", file=sys.stderr)
+    return resolved
+
+
+def send_meeting_notification(gmail, event: dict,
+                              items: list[tuple[str, dict, str, dict | None]]) -> str | None:
+    """Email one combined message for all recordings matched to the same calendar event."""
+    prepared = prepare_meeting_notification(event, items)
+    if prepared is None:
+        return None
+    if prepared["delivery_mode"] == "test":
+        send_video_link_email(
+            gmail, prepared["recipients"], prepared["earliest_start"],
+            prepared["videos"], note=prepared["note"],
+        )
+        print(f"Test email sent to {', '.join(prepared['recipients'])}.")
         return "test"
-    send_video_link_email(gmail, attendees, earliest_start, videos)
-    print(f"Emailed {len(attendees)} attendee(s).")
+    send_video_link_email(gmail, prepared["recipients"], prepared["earliest_start"], prepared["videos"])
+    print(f"Emailed {len(prepared['recipients'])} attendee(s).")
     return "live"
 
 
+def queue_meeting_approval(gmail, uploaded: dict, event: dict,
+                           items: list[tuple[str, dict, str, dict | None]]) -> str | None:
+    """Send an approval draft to approver_email and persist the frozen draft for reply polling."""
+    prepared = prepare_meeting_notification(event, items)
+    if prepared is None:
+        return None
+    approver_email = SETTINGS["email_notifications"]["approver_email"].strip()
+    draft_text = format_approval_draft(
+        mass_subject=prepared["subject"],
+        mass_body=prepared["body"],
+        recipients=prepared["recipients"],
+        live_attendees=prepared["live_attendees"],
+        configured_excluded=prepared["configured_excluded"],
+        calendar_excluded=prepared["calendar_excluded"],
+        organizer_email=prepared["organizer_email"],
+        playlist_name=prepared["playlist_name"],
+        delivery_mode=prepared["delivery_mode"],
+    )
+    sent = send_approval_request_email(
+        gmail, approver_email, f"[APPROVAL REQUIRED] {prepared['subject']}", draft_text
+    )
+    pending = uploaded.setdefault("pending_approvals", {})
+    pending[sent["id"]] = {
+        "thread_id": sent["threadId"],
+        "request_message_id": sent["id"],
+        "rfc_message_id": sent["rfc_message_id"],
+        "approver_email": approver_email,
+        "requested_at": datetime.now(timezone.utc).isoformat(),
+        "file_ids": [file_id for file_id, *_ in prepared["ordered"]],
+        "playlist": prepared["playlist_name"],
+        "delivery_mode": prepared["delivery_mode"],
+        "recipients": prepared["recipients"],
+        "live_attendees": prepared["live_attendees"],
+        "excluded_emails": prepared["configured_excluded"],
+        "subject": prepared["subject"],
+        "body": prepared["body"],
+    }
+    for _, entry, *_ in prepared["ordered"]:
+        entry["notified"] = "awaiting_approval"
+        entry["approval_id"] = sent["id"]
+    print(
+        f"Approval draft sent to {approver_email} "
+        f"({len(prepared['recipients'])} recipient(s), {len(prepared['configured_excluded'])} excluded)."
+    )
+    return "awaiting_approval"
+
+
 def notify_pending_uploads(uploaded: dict) -> None:
-    """Send combined per-meeting emails for all pending uploads; failures never fail the upload."""
+    """Send combined per-meeting emails (or approval drafts) for pending uploads."""
     options = SETTINGS.get("email_notifications", {})
     if not options.get("enabled"):
         return
+    if uploaded.get("pending_approvals"):
+        try:
+            check_pending_approvals(uploaded)
+        except (HttpError, OSError, RuntimeError, SystemExit) as exc:
+            print(f"Email approval check failed: {exc}", file=sys.stderr)
     pending = [(file_id, entry) for file_id, entry in list(uploaded["uploads"].items())
                if entry.get("notified") is False and entry.get("video_id")]
     if not pending:
@@ -720,15 +1139,89 @@ def notify_pending_uploads(uploaded: dict) -> None:
         print(f"Email notification failed: {exc}", file=sys.stderr)
         return
 
+    require_approval = bool(options.get("require_approval", False))
     for event, items in grouped.values():
         try:
-            result = send_meeting_notification(gmail, event, items)
+            if require_approval:
+                result = queue_meeting_approval(gmail, uploaded, event, items)
+            else:
+                result = send_meeting_notification(gmail, event, items)
         except (HttpError, OSError, RuntimeError, SystemExit) as exc:
             print(f"Email notification failed: {exc}", file=sys.stderr)
         else:
             for _, entry, *_ in items:
                 entry["notified"] = result or "skipped"
             save_uploaded(uploaded)
+
+
+def check_email_approvals_cmd(args) -> None:
+    require_settings()
+    with upload_lock():
+        uploaded = load_uploaded()
+        resolved = check_pending_approvals(uploaded)
+        if not resolved:
+            remaining = len(uploaded.get("pending_approvals") or {})
+            if remaining:
+                print(f"{remaining} email approval(s) still awaiting reply.")
+            else:
+                print("No pending email approvals.")
+
+
+def send_test_approval_draft_cmd(args) -> None:
+    """Send a read-only test approval draft to approver_email without modifying uploaded.json."""
+    require_settings()
+    options = SETTINGS.get("email_notifications", {})
+    approver_email = (args.approver or options.get("approver_email") or "").strip()
+    if not approver_email or "@" not in approver_email:
+        raise ValueError("Set email_notifications.approver_email in config.json or pass --approver.")
+    uploaded = load_uploaded()
+    candidates = [
+        (fid, entry) for fid, entry in uploaded["uploads"].items()
+        if entry.get("video_id") and (not args.file_id or fid == args.file_id)
+    ]
+    if not candidates:
+        raise RuntimeError("No matching uploaded recording with a video_id found in uploaded.json.")
+    epoch = datetime.min.replace(tzinfo=timezone.utc)
+    file_id, entry = max(
+        candidates,
+        key=lambda item: parse_api_time(item[1]["created_time"]) if item[1].get("created_time") else epoch,
+    )
+    gmail = gmail_service(interactive=False)
+    cal = calendar_service(interactive=False)
+    meet = meet_service(interactive=False)
+    start = entry.get("recording_start")
+    if not start:
+        found = find_recording_record(meet, file_id)
+        if found:
+            start = found[1].get("startTime") or found[0].get("startTime")
+    if not start:
+        start = entry.get("created_time") or datetime.now(timezone.utc).isoformat()
+    code = get_meeting_code(meet, file_id)
+    event = code and find_calendar_event(cal, code, start, options.get("event_window_hours", 6))
+    if event is None:
+        raise RuntimeError(f"No matching Google Calendar event found for recording {file_id}.")
+    rule = rule_for_upload_entry(entry)
+    prepared = prepare_meeting_notification(event, [(file_id, entry, start, rule)])
+    if prepared is None:
+        raise RuntimeError("Calendar event has zero eligible recipients after exclusions.")
+    draft_text = format_approval_draft(
+        mass_subject=prepared["subject"],
+        mass_body=prepared["body"],
+        recipients=prepared["recipients"],
+        live_attendees=prepared["live_attendees"],
+        configured_excluded=prepared["configured_excluded"],
+        calendar_excluded=prepared["calendar_excluded"],
+        organizer_email=prepared["organizer_email"],
+        playlist_name=prepared["playlist_name"],
+        delivery_mode=prepared["delivery_mode"],
+        banner="[TEST APPROVAL DRAFT — Replying to this test email will NOT email attendees.]",
+    )
+    sent = send_approval_request_email(
+        gmail, approver_email, f"[TEST APPROVAL DRAFT] {prepared['subject']}", draft_text
+    )
+    thread = gmail.users().threads().get(userId="me", id=sent["threadId"], format="full").execute()
+    print(f"Sent test approval draft to {approver_email} (message_id={sent['id']}, thread_id={sent['threadId']}).")
+    print(f"Verified thread read access: {len(thread.get('messages', []))} message(s) in thread.")
 
 
 def playlist_name_for_participants(participants: set[str]) -> str:
@@ -1076,6 +1569,9 @@ def routine_upload_dry_test(args) -> None:
     pending_count = sum(bool(entry.get("playlist_pending")) for entry in uploaded["uploads"].values())
     if pending_count:
         print(f"{pending_count} previously uploaded video(s) need playlist recovery.")
+    approval_count = len(uploaded.get("pending_approvals") or {})
+    if approval_count:
+        print(f"{approval_count} email approval(s) awaiting reply.")
     videos = sorted(recording_files(drive, recording_query(last_uploaded_time)),
                     key=lambda video: parse_api_time(video["createdTime"]))
     if not videos:
@@ -1126,8 +1622,11 @@ def routine_upload_dry_test(args) -> None:
                     email_groups[key][1].append(rule)
 
     if email_enabled:
+        options = SETTINGS["email_notifications"]
         suffix = (" (test mode: sent only to test recipients)"
-                  if SETTINGS["email_notifications"].get("test_mode", True) else "")
+                  if options.get("test_mode", True) else "")
+        if options.get("require_approval"):
+            suffix += f" (approval draft to {options['approver_email']})"
         for event, rules in email_groups.values():
             rule = highest_priority_rule(rules)
             count = len(event_attendee_emails(event, excluded_notification_emails(rule)))
@@ -1225,6 +1724,15 @@ def build_parser() -> argparse.ArgumentParser:
     r = sub.add_parser("archive-records", help="Archive conference records to Drive (Task 2 only)")
     r.set_defaults(func=lambda a: archive_attendance_records(
         drive_service(interactive=False), meet_service(interactive=False)))
+
+    sub.add_parser("check-email-approvals", help="Check Gmail replies for pending email approvals").set_defaults(
+        func=check_email_approvals_cmd
+    )
+
+    ta = sub.add_parser("test-email-approval", help="Send a read-only test approval draft to approver")
+    ta.add_argument("--approver", help="Override approver_email for the test draft")
+    ta.add_argument("--file-id", help="Use a specific tracked Drive file ID instead of the latest")
+    ta.set_defaults(func=send_test_approval_draft_cmd)
 
     a = sub.add_parser("analyze-attendance", help="Analyze attendance archive and generate bar chart")
     a.add_argument("--upload", action="store_true", help="Upload chart to Google Drive")

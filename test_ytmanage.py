@@ -538,6 +538,334 @@ class EmailNotificationTest(ConfiguredTest):
             self.assertEqual(ytmanage.email_intro("2024-11-06T01:30:00Z"), "Hello 05/11/2024")
             self.assertEqual(ytmanage.email_part_label(2), "Phần 2")
 
+    @staticmethod
+    def encode_b64(text: str) -> str:
+        import base64
+        return base64.urlsafe_b64encode(text.encode("utf-8")).decode("ascii").rstrip("=")
+
+    @staticmethod
+    def decode_raw_message(raw: str):
+        import base64
+        from email import message_from_bytes, policy
+        return message_from_bytes(base64.urlsafe_b64decode(raw), policy=policy.default)
+
+    def queue_sample_approval(self, directory: str):
+        event = {
+            **self.EVENT,
+            "attendees": [
+                {"email": "host@example.com", "organizer": True, "self": True},
+                {"email": "other-host@example.com"},
+                {"email": "member-a@example.com"},
+                {"email": "member-b@example.com"},
+            ],
+        }
+        rules = [
+            {"attendee": "hostLogin", "title_name": "Formal Host",
+             "playlist_name": "Playlist A", "playlist_id": "id-a",
+             "exclude_emails": ["other-host@example.com"]},
+        ]
+        uploaded = {"uploads": {
+            "part1": {
+                "video_id": "vid-1", "title": "2024 11 05 | Formal Host",
+                "recording_start": "2024-11-06T01:17:00Z", "created_time": "2024-11-06T03:07:00Z",
+                "playlist": "Playlist A", "routing_attendee": "hostLogin", "notified": False,
+            },
+            "part2": {
+                "video_id": "vid-2", "title": "2024 11 05 | Formal Host",
+                "recording_start": "2024-11-06T02:15:00Z", "created_time": "2024-11-06T03:25:00Z",
+                "playlist": "Playlist A", "routing_attendee": "hostLogin", "notified": False,
+            },
+        }}
+        gmail = MagicMock()
+        gmail.users.return_value.messages.return_value.send.return_value.execute.return_value = {
+            "id": "req-msg-1", "threadId": "thread-1",
+        }
+        with patch.object(ytmanage, "ROUTING_RULES", rules), \
+             self.settings(test_mode=False, require_approval=True, approver_email="owner@example.com",
+                           excluded_recipients=["off-calendar-skip@example.com"],
+                           part_label="Phần {part}"), \
+             patch.object(ytmanage, "UPLOADED_LOG", Path(directory) / "uploaded.json"), \
+             patch.object(ytmanage, "gmail_service", return_value=gmail), \
+             patch.object(ytmanage, "calendar_service"), patch.object(ytmanage, "meet_service"), \
+             patch.object(ytmanage, "get_meeting_code", return_value="abc-defg-hij"), \
+             patch.object(ytmanage, "find_calendar_event", return_value=event), \
+             redirect_stdout(io.StringIO()):
+            ytmanage.notify_pending_uploads(uploaded)
+        return uploaded, gmail
+
+    def test_approval_draft_includes_excluded_emails_recipients_and_preview(self):
+        with tempfile.TemporaryDirectory() as directory:
+            uploaded, gmail = self.queue_sample_approval(directory)
+            send = gmail.users.return_value.messages.return_value.send
+            send.assert_called_once()
+            draft_msg = self.decode_raw_message(send.call_args.kwargs["body"]["raw"])
+            self.assertEqual(draft_msg["To"], "owner@example.com")
+            self.assertIsNone(draft_msg["Bcc"])
+            self.assertEqual(draft_msg["Subject"], "[APPROVAL REQUIRED] Meeting recording 2024/11/05")
+            self.assertEqual(draft_msg["X-GoogleMeet2YouTube"], "approval-request")
+            content = draft_msg.get_content()
+            self.assertIn(
+                "Reply YES on the first line to send this email, or NO to cancel (expires after 7 days).",
+                content,
+            )
+            self.assertIn("Playlist: Playlist A", content)
+            self.assertIn("Excluded emails (2 configured; 1 removed from calendar invite):", content)
+            self.assertIn("- off-calendar-skip@example.com (configured exclusion)", content)
+            self.assertIn("- other-host@example.com (on calendar invite — excluded)", content)
+            self.assertIn("Organizer excluded automatically: host@example.com", content)
+            self.assertIn("Recipients to be Bcc'd (2):\n- member-a@example.com\n- member-b@example.com", content)
+            self.assertIn("Phần 1 — 2024 11 05 | Formal Host\nhttps://youtu.be/vid-1", content)
+            self.assertIn("Phần 2 — 2024 11 05 | Formal Host\nhttps://youtu.be/vid-2", content)
+            self.assertEqual(uploaded["uploads"]["part1"]["notified"], "awaiting_approval")
+            self.assertEqual(uploaded["uploads"]["part2"]["notified"], "awaiting_approval")
+            self.assertIn("req-msg-1", uploaded["pending_approvals"])
+
+    def test_yes_reply_sends_frozen_bcc_email_and_clears_pending_approval(self):
+        with tempfile.TemporaryDirectory() as directory:
+            uploaded, _ = self.queue_sample_approval(directory)
+            reply_text = (
+                "  Yes!  \n\nSent from my iPhone\n\n"
+                "On Wed, Dec 22, 2026 at 5:15 PM Sender <sender@example.com>\n"
+                "wrote:\n> NO\n"
+            )
+            gmail = MagicMock()
+            gmail.users.return_value.threads.return_value.get.return_value.execute.return_value = {
+                "id": "thread-1",
+                "messages": [
+                    {"id": "req-msg-1", "payload": {"headers": [{"name": "From", "value": "sender@example.com"}]}},
+                    {
+                        "id": "reply-1",
+                        "payload": {
+                            "mimeType": "multipart/alternative",
+                            "headers": [{"name": "From", "value": "Project Owner <OWNER@example.com>"}],
+                            "parts": [
+                                {"mimeType": "text/plain", "body": {"data": self.encode_b64(reply_text)}},
+                                {"mimeType": "text/html", "body": {"data": self.encode_b64("<div>Yes!</div>")}},
+                            ],
+                        },
+                    },
+                ],
+            }
+            with patch.object(ytmanage, "UPLOADED_LOG", Path(directory) / "uploaded.json"), \
+                 redirect_stdout(io.StringIO()):
+                resolved = ytmanage.check_pending_approvals(uploaded, gmail=gmail)
+                again = ytmanage.check_pending_approvals(uploaded, gmail=gmail)
+            self.assertEqual(resolved, 1)
+            self.assertEqual(again, 0)
+            sends = gmail.users.return_value.messages.return_value.send.call_args_list
+            self.assertEqual(len(sends), 2)
+            mass_msg = self.decode_raw_message(sends[0].kwargs["body"]["raw"])
+            self.assertEqual(mass_msg["Bcc"], "member-a@example.com, member-b@example.com")
+            self.assertIsNone(mass_msg["To"])
+            self.assertIsNone(mass_msg["Cc"])
+            self.assertIn("Phần 1 — 2024 11 05 | Formal Host", mass_msg.get_content())
+            status_msg = self.decode_raw_message(sends[1].kwargs["body"]["raw"])
+            self.assertEqual(status_msg["To"], "owner@example.com")
+            self.assertEqual(status_msg["X-GoogleMeet2YouTube"], "approval-status")
+            self.assertEqual(sends[1].kwargs["body"]["threadId"], "thread-1")
+            self.assertEqual(uploaded["uploads"]["part1"]["notified"], "live")
+            self.assertEqual(uploaded["uploads"]["part2"]["notified"], "live")
+            self.assertNotIn("pending_approvals", uploaded)
+
+    def test_non_yes_replies_cancel_without_sending_mass_email(self):
+        replies = [
+            ("text/plain", "no\n\nOn Wed, Dec 22... wrote:\n> YES"),
+            ("text/plain", "not"),
+            ("text/plain", "Don't send yet"),
+            ("text/plain", "\nVào Th 4, 22 thg 12, 2026 <s@example.com>\nđã viết:\n> YES"),
+            ("text/html", "<div>No</div><div class='gmail_quote'>YES</div>"),
+        ]
+        for mime_type, body_text in replies:
+            with self.subTest(body_text=body_text), tempfile.TemporaryDirectory() as directory:
+                uploaded, _ = self.queue_sample_approval(directory)
+                gmail = MagicMock()
+                gmail.users.return_value.threads.return_value.get.return_value.execute.return_value = {
+                    "id": "thread-1",
+                    "messages": [
+                        {"id": "req-msg-1", "payload": {"headers": []}},
+                        {
+                            "id": "reply-no",
+                            "payload": {
+                                "mimeType": mime_type,
+                                "headers": [{"name": "From", "value": "owner@example.com"}],
+                                "body": {"data": self.encode_b64(body_text)},
+                            },
+                        },
+                    ],
+                }
+                with patch.object(ytmanage, "UPLOADED_LOG", Path(directory) / "uploaded.json"), \
+                     redirect_stdout(io.StringIO()):
+                    resolved = ytmanage.check_pending_approvals(uploaded, gmail=gmail)
+                self.assertEqual(resolved, 1)
+                sends = gmail.users.return_value.messages.return_value.send.call_args_list
+                self.assertEqual(len(sends), 1)
+                only_msg = self.decode_raw_message(sends[0].kwargs["body"]["raw"])
+                self.assertEqual(only_msg["X-GoogleMeet2YouTube"], "approval-status")
+                self.assertIsNone(only_msg["Bcc"])
+                self.assertEqual(uploaded["uploads"]["part1"]["notified"], "rejected")
+                self.assertEqual(uploaded["uploads"]["part2"]["notified"], "rejected")
+                self.assertNotIn("pending_approvals", uploaded)
+
+    def test_approval_ignores_drafts_auto_replies_own_messages_and_other_senders(self):
+        with tempfile.TemporaryDirectory() as directory:
+            uploaded, _ = self.queue_sample_approval(directory)
+            gmail = MagicMock()
+            gmail.users.return_value.threads.return_value.get.return_value.execute.return_value = {
+                "id": "thread-1",
+                "messages": [
+                    {"id": "req-msg-1", "payload": {"headers": [{"name": "From", "value": "owner@example.com"}]}},
+                    {
+                        "id": "unsent-draft",
+                        "labelIds": ["DRAFT"],
+                        "payload": {
+                            "mimeType": "text/plain",
+                            "headers": [{"name": "From", "value": "owner@example.com"}],
+                            "body": {"data": self.encode_b64("YES")},
+                        },
+                    },
+                    {
+                        "id": "vacation-ooo",
+                        "payload": {
+                            "mimeType": "text/plain",
+                            "headers": [
+                                {"name": "From", "value": "owner@example.com"},
+                                {"name": "Auto-Submitted", "value": "auto-replied"},
+                            ],
+                            "body": {"data": self.encode_b64("I am out of office")},
+                        },
+                    },
+                    {
+                        "id": "wrong-sender",
+                        "payload": {
+                            "mimeType": "text/plain",
+                            "headers": [{"name": "From", "value": "someone-else@example.com"}],
+                            "body": {"data": self.encode_b64("YES")},
+                        },
+                    },
+                    {
+                        "id": "system-note",
+                        "payload": {
+                            "mimeType": "text/plain",
+                            "headers": [
+                                {"name": "From", "value": "owner@example.com"},
+                                {"name": "X-GoogleMeet2YouTube", "value": "approval-status"},
+                            ],
+                            "body": {"data": self.encode_b64("YES")},
+                        },
+                    },
+                ],
+            }
+            with patch.object(ytmanage, "UPLOADED_LOG", Path(directory) / "uploaded.json"), \
+                 redirect_stdout(io.StringIO()):
+                resolved = ytmanage.check_pending_approvals(uploaded, gmail=gmail)
+            self.assertEqual(resolved, 0)
+            gmail.users.return_value.messages.return_value.send.assert_not_called()
+            self.assertEqual(uploaded["uploads"]["part1"]["notified"], "awaiting_approval")
+            self.assertIn("req-msg-1", uploaded["pending_approvals"])
+
+    def test_latest_approver_reply_wins_when_multiple_replies_exist(self):
+        with tempfile.TemporaryDirectory() as directory:
+            uploaded, _ = self.queue_sample_approval(directory)
+            gmail = MagicMock()
+            gmail.users.return_value.threads.return_value.get.return_value.execute.return_value = {
+                "id": "thread-1",
+                "messages": [
+                    {"id": "req-msg-1", "payload": {"headers": []}},
+                    {"id": "r1", "payload": {"mimeType": "text/plain",
+                                             "headers": [{"name": "From", "value": "owner@example.com"}],
+                                             "body": {"data": self.encode_b64("Yes")}}},
+                    {"id": "r2", "payload": {"mimeType": "text/plain",
+                                             "headers": [{"name": "From", "value": "owner@example.com"}],
+                                             "body": {"data": self.encode_b64("No, wait!")}}},
+                ],
+            }
+            with patch.object(ytmanage, "UPLOADED_LOG", Path(directory) / "uploaded.json"), \
+                 redirect_stdout(io.StringIO()):
+                self.assertEqual(ytmanage.check_pending_approvals(uploaded, gmail=gmail), 1)
+            sends = gmail.users.return_value.messages.return_value.send.call_args_list
+            self.assertEqual(len(sends), 1)
+            self.assertIsNone(self.decode_raw_message(sends[0].kwargs["body"]["raw"])["Bcc"])
+            self.assertEqual(uploaded["uploads"]["part1"]["notified"], "rejected")
+
+    def test_deleted_or_errored_thread_does_not_block_other_pending_approvals(self):
+        from googleapiclient.errors import HttpError
+        with tempfile.TemporaryDirectory() as directory:
+            uploaded, _ = self.queue_sample_approval(directory)
+            second_approval = {
+                **uploaded["pending_approvals"]["req-msg-1"],
+                "thread_id": "thread-2",
+                "request_message_id": "req-msg-2",
+                "file_ids": ["other_file"],
+            }
+            uploaded["uploads"]["other_file"] = {"video_id": "vid-other", "notified": "awaiting_approval"}
+            uploaded["pending_approvals"]["req-msg-2"] = second_approval
+            not_found = HttpError(SimpleNamespace(status=404, reason="Not Found"), b"deleted")
+            ok_thread = {
+                "id": "thread-2",
+                "messages": [
+                    {"id": "req-msg-2", "payload": {"headers": []}},
+                    {"id": "reply-yes", "payload": {"mimeType": "text/plain",
+                                                    "headers": [{"name": "From", "value": "owner@example.com"}],
+                                                    "body": {"data": self.encode_b64("yes")}}},
+                ],
+            }
+            gmail = MagicMock()
+            gmail.users.return_value.threads.return_value.get.return_value.execute.side_effect = [
+                not_found, ok_thread,
+            ]
+            with patch.object(ytmanage, "UPLOADED_LOG", Path(directory) / "uploaded.json"), \
+                 redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                resolved = ytmanage.check_pending_approvals(uploaded, gmail=gmail)
+            self.assertEqual(resolved, 2)
+            self.assertEqual(uploaded["uploads"]["part1"]["notified"], "rejected")
+            self.assertEqual(uploaded["uploads"]["other_file"]["notified"], "live")
+            self.assertNotIn("pending_approvals", uploaded)
+
+    def test_three_line_wrapped_attribution_and_outlook_divider_ignore_quoted_yes(self):
+        for body_text in (
+            "\nOn Wed, Dec 22, 2026 at 5:18 PM Very Long Organization Name\n"
+            "<very.long.sender.address@example.com>\nwrote:\n> YES",
+            "\n________________________________\nFrom: Sender <s@example.com>\n\nYES",
+        ):
+            self.assertEqual(ytmanage.parse_approval_reply(body_text)[0], "rejected")
+
+    def test_approval_expires_after_one_week_without_sending_mass_email(self):
+        from datetime import datetime, timedelta, timezone
+        with tempfile.TemporaryDirectory() as directory:
+            uploaded, _ = self.queue_sample_approval(directory)
+            requested_at = datetime(2026, 12, 22, 7, 0, 0, tzinfo=timezone.utc)
+            uploaded["pending_approvals"]["req-msg-1"]["requested_at"] = requested_at.isoformat()
+            gmail = MagicMock()
+            gmail.users.return_value.threads.return_value.get.return_value.execute.return_value = {
+                "id": "thread-1",
+                "messages": [{"id": "req-msg-1", "payload": {"headers": []}}],
+            }
+            with patch.object(ytmanage, "UPLOADED_LOG", Path(directory) / "uploaded.json"), \
+                 self.settings(require_approval=True, approver_email="owner@example.com",
+                               approval_expiry_hours=168), \
+                 redirect_stdout(io.StringIO()):
+                # 1 second before 7 days: still waiting, not expired
+                just_before = requested_at + timedelta(hours=168) - timedelta(seconds=1)
+                self.assertEqual(ytmanage.check_pending_approvals(uploaded, gmail=gmail, now=just_before), 0)
+                self.assertIn("req-msg-1", uploaded["pending_approvals"])
+                self.assertEqual(uploaded["uploads"]["part1"]["notified"], "awaiting_approval")
+
+                # Exactly at 7 days (168 hours): expires without sending mass email
+                gmail.reset_mock()
+                at_one_week = requested_at + timedelta(hours=168)
+                self.assertEqual(ytmanage.check_pending_approvals(uploaded, gmail=gmail, now=at_one_week), 1)
+
+            gmail.users.return_value.threads.return_value.get.assert_not_called()
+            sends = gmail.users.return_value.messages.return_value.send.call_args_list
+            self.assertEqual(len(sends), 1)
+            expiry_notice = self.decode_raw_message(sends[0].kwargs["body"]["raw"])
+            self.assertIsNone(expiry_notice["Bcc"])
+            self.assertEqual(expiry_notice["To"], "owner@example.com")
+            self.assertIn("expired after 7 days", expiry_notice.get_content())
+            self.assertEqual(uploaded["uploads"]["part1"]["notified"], "expired")
+            self.assertEqual(uploaded["uploads"]["part2"]["notified"], "expired")
+            self.assertNotIn("pending_approvals", uploaded)
+
     def test_settings_validate_email_notifications(self):
         with tempfile.TemporaryDirectory() as directory:
             config = Path(directory) / "config.json"
@@ -546,7 +874,12 @@ class EmailNotificationTest(ConfiguredTest):
             with patch.object(settings, "CONFIG_FILE", config):
                 for bad in ({"subject": "{unknown}"}, {"body": 5}, {"part_label": "{unknown}"},
                             {"part_label": 5}, {"enabled": "yes"}, {"event_window_hours": 0},
+                            {"approval_expiry_hours": 0}, {"approval_expiry_hours": True},
+                            {"approval_expiry_hours": "168"},
                             {"test_recipients": ["nope"]}, {"excluded_recipients": ["nope"]},
+                            {"require_approval": "yes"}, {"require_approval": True},
+                            {"require_approval": True, "approver_email": "nope"},
+                            {"require_approval": True, "approver_email": "bad space@example.com"},
                             {"enabled": True}):
                     config.write_text(json.dumps({**base, "email_notifications": bad}))
                     with self.assertRaises(ValueError):
@@ -566,7 +899,8 @@ class EmailNotificationTest(ConfiguredTest):
                               "exclude_emails": ["skip@example.com"]}]
                 good = {"enabled": True, "test_recipients": ["a@example.com"],
                         "excluded_recipients": ["global@example.com"], "part_label": "Part {part}",
-                        "event_window_hours": 6}
+                        "require_approval": True, "approver_email": "owner@example.com",
+                        "approval_expiry_hours": 168, "event_window_hours": 6}
                 config.write_text(json.dumps({**base, "routing_rules": good_rule, "email_notifications": good}))
                 loaded = settings.load_settings()
                 self.assertEqual(loaded["email_notifications"], good)

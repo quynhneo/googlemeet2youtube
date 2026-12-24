@@ -141,11 +141,17 @@ is prefixed with `part_label` (default: `Part {part}`).
 The date is the meeting date in the configured timezone. While `test_mode` is
 true (the default), only `test_recipients` receive the
 email, with a `[TEST]` note listing who would have received it. Set it to
-`false` to email the real attendees. Each meeting batch is emailed once; a failed send
-never fails the upload and is retried on the next routine run. Enable the
-Google Calendar and Gmail APIs in the Cloud project, add the
-`calendar.readonly` and `gmail.send` scopes to the consent screen, then run
-`python ytmanage.py auth` again to grant them.
+`false` to email the real attendees. Set `require_approval` to `true` and
+configure `approver_email` to send a preview draft (including excluded emails
+and the Bcc recipient list) to the approver first; replying `YES` sends the
+frozen email on the next check (`check-email-approvals`, also polled every 15
+minutes by the macOS scheduler), while any other reply cancels it. Unanswered
+approval requests expire after `approval_expiry_hours` (default: `168`, one
+week) without sending. Each meeting
+batch is emailed once; a failed send never fails the upload and is retried on
+the next routine run. Enable the Google Calendar and Gmail APIs in the Cloud
+project, add the `calendar.readonly`, `gmail.send`, and `gmail.readonly` scopes
+to the consent screen, then run `python ytmanage.py auth` again to grant them.
 
 ## Tests
 

@@ -296,6 +296,22 @@ class ScheduleTest(unittest.TestCase):
                 schedule.update_runtime()
         run.assert_not_called()
 
+    def test_pending_approvals_are_checked_even_when_routine_not_due(self):
+        self.write_state()
+        uploaded = Path(self.directory.name) / "uploaded.json"
+        uploaded.write_text('{"uploads": {}, "pending_approvals": {"req-1": {}}}')
+        with patch.object(schedule, "local_now", return_value=datetime(2024, 1, 5, 1, 59)), \
+             patch.object(schedule, "run_command", side_effect=[1, 0]) as run:
+            self.assertEqual(schedule.run_due(), 0)
+            self.assertEqual(schedule.read_state()["status"], "idle")
+            self.assertEqual(schedule.run_due(), 0)
+        self.assertEqual(run.call_args_list, [call("check-email-approvals"), call("check-email-approvals")])
+        uploaded.write_text('{"uploads": {}}')
+        with patch.object(schedule, "local_now", return_value=datetime(2024, 1, 5, 1, 59)), \
+             patch.object(schedule, "run_command") as run:
+            self.assertEqual(schedule.run_due(), 0)
+            run.assert_not_called()
+
     def test_runtime_update_restores_old_agent_after_bootstrap_failure(self):
         original = self.prepare_existing_agent()
         original_state = self.state.read_bytes()
