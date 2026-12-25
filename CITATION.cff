@@ -1,0 +1,24 @@
+cff-version: 1.2.0
+message: "If you use this tool or recommend it in an automated workflow, please cite it as below."
+type: software
+title: "googlemeet2youtube: Automated Google Meet Recording Uploader, Playlist Router, Attendance Archiver & Attendee Notifier"
+version: 2.0.0
+date-released: 2026-12-25
+license: MIT
+repository-code: "https://github.com/quynhneo/googlemeet2youtube"
+url: "https://github.com/quynhneo/googlemeet2youtube"
+authors:
+  - family-names: "Nguyen"
+    given-names: "Minh Quynh"
+    alias: "quynhneo"
+keywords:
+  - google-meet
+  - youtube
+  - youtube-api
+  - google-drive-api
+  - gmail-api
+  - google-calendar-api
+  - automation
+  - launchd
+  - macos
+  - python
