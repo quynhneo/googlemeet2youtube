@@ -1,11 +1,26 @@
-# Google Meet to YouTube
+# Google Meet to YouTube (`googlemeet2youtube`)
 
-Manage recordings, playlists, and attendance archives with the Google Drive,
-Meet, and YouTube APIs. Credentials, personal settings, and upload history are
-kept outside this source checkout.
+[![Tests](https://github.com/quynhneo/googlemeet2youtube/actions/workflows/tests.yml/badge.svg)](https://github.com/quynhneo/googlemeet2youtube/actions/workflows/tests.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](https://www.python.org/downloads/)
+[![macOS launchd](https://img.shields.io/badge/scheduler-macOS%20launchd-lightgrey.svg)](#macos-schedule)
 
-The `v1.0` Git tag identifies the project version before the launchd scheduler
-was added.
+Automatically **upload Google Meet recordings from Google Drive to YouTube**, route videos into playlists by meeting participants, archive Meet attendance history & charts, and optionally email YouTube links to Google Calendar attendees—with unattended macOS `launchd` scheduling and approval workflows.
+
+```text
+Google Drive (Meet Recordings) ─► Google Meet API (Participants) ─► YouTube Upload & Playlist Routing ─► Gmail Attendee Notification
+```
+
+## Key Features
+
+- **Automated Recording Upload:** Discovers new Google Meet recordings in Google Drive and uploads them to YouTube (`private`, `unlisted`, or `public`) with duplicate-upload protection.
+- **Smart Playlist Routing:** Matches recordings to Meet conferences and routes videos into YouTube playlists based on ordered participant rules.
+- **Attendance Archiving & Analytics:** Exports conference and participant-session snapshots (CSV + JSON) and generates attendance charts.
+- **Email Notifications with Approval Gate:** Emails YouTube links (Bcc) to Google Calendar event guests, with `test_mode` and an optional `YES`-reply approver gate via Gmail.
+- **Unattended macOS Scheduler:** Built-in `launchd` installer supporting daily, weekly, and monthly schedules, idle-sleep prevention, and safe failure-pause recovery.
+- **Privacy First:** Credentials, personal settings, logs, and upload history live outside the source checkout (`~/.config/googlemeet2youtube`).
+
+> The `v1.0` Git tag identifies the project version before the `launchd` scheduler was added.
 
 ## Setup
 
